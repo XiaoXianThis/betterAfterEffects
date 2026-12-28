@@ -16,7 +16,9 @@ name: CI full
 on:
   push:
     branches: [main, dev]
-    tags: ['v*']
+    tags:
+      - 'v*'
+      - '!v*-wxian*'
   workflow_dispatch:
     inputs:
       packages_only:
