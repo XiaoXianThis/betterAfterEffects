@@ -70,9 +70,9 @@ pub(crate) struct Depth {
 pub(crate) use imp::{Coming, FootageCache};
 
 /// Footage drawn as colour bars (or another placeholder) instead of its
-/// frame: the file could not be read (missing, a codec the system lacks, a
-/// frame the decoder failed on). Previews show the bars as AE does; an
-/// export says which file, layer and frames ([`footage_failed`]).
+/// frame: the file could not be read (missing, unsupported format, a codec
+/// the system lacks, a frame the decoder failed on). Previews show the bars
+/// as AE does; an export says which file, layer and frames ([`footage_failed`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FootageFailure {
     /// The file (or the footage item's name when it has no file).
@@ -86,6 +86,17 @@ pub struct FootageFailure {
     /// there and cannot be read stops its render
     /// ([`crate::export::ExportSettings::stop_at_unreadable`]).
     pub missing: bool,
+    /// The file is present on disk, but its media format is not supported by
+    /// BAE (e.g. `.swf`). Like missing footage, exports render AE's colour-bars
+    /// placeholder with a warning rather than stopping the render.
+    pub unsupported: bool,
+}
+
+/// Error from opening a footage source in [`FootageCache`].
+#[derive(Clone, Debug)]
+pub(crate) struct OpenError {
+    pub message: String,
+    pub unsupported_format: bool,
 }
 
 /// More failures than this in one frame are dropped.
@@ -120,15 +131,21 @@ impl Drop for LayerGuard {
 /// ([`crate::RenderedFrame::footage_failures`]), so an export says which
 /// frames show bars instead of passing them as rendered.
 pub fn footage_failed(file: &str, message: &str) {
-    note_failure(file, message, false);
+    note_failure(file, message, false, false);
 }
 
 /// [`footage_failed`] for what is not there ([`FootageFailure::missing`]).
 pub fn footage_missing(file: &str, message: &str) {
-    note_failure(file, message, true);
+    note_failure(file, message, true, false);
 }
 
-fn note_failure(file: &str, message: &str, missing: bool) {
+/// [`footage_failed`] for a format BAE does not support
+/// ([`FootageFailure::unsupported`]).
+pub fn footage_unsupported(file: &str, message: &str) {
+    note_failure(file, message, false, true);
+}
+
+fn note_failure(file: &str, message: &str, missing: bool, unsupported: bool) {
     let layer = LAYER.with(|l| l.borrow().clone());
     FAILURES.with(|f| {
         let mut f = f.borrow_mut();
@@ -137,6 +154,7 @@ fn note_failure(file: &str, message: &str, missing: bool) {
             layer,
             message: message.to_owned(),
             missing,
+            unsupported,
         };
         if f.len() < MAX_FAILURES && !f.contains(&failure) {
             f.push(failure);
@@ -180,11 +198,14 @@ mod imp {
             path: &Path,
             _footage: &crate::input::FootageRef,
             _depth: super::Depth,
-        ) -> Result<Option<Arc<dyn LayerSource>>, String> {
-            Err(format!(
-                "footage {}: bae-render was built without the `media` feature",
-                path.display()
-            ))
+        ) -> Result<Option<Arc<dyn LayerSource>>, super::OpenError> {
+            Err(super::OpenError {
+                message: format!(
+                    "footage {}: bae-render was built without the `media` feature",
+                    path.display()
+                ),
+                unsupported_format: false,
+            })
         }
 
         pub fn channels(
@@ -586,7 +607,8 @@ mod imp {
                         error => (&self.path, error.to_string()),
                     };
                     let missing = matches!(error, MediaError::MissingFrame { .. });
-                    super::note_failure(&file.display().to_string(), &reason, missing);
+                    let unsupported = matches!(error, MediaError::UnsupportedFormat(_));
+                    super::note_failure(&file.display().to_string(), &reason, missing, unsupported);
                     return self
                         .bars
                         .get_or_init(|| crate::bars::ColorBars::new(self.size, None))
@@ -832,9 +854,13 @@ mod imp {
         library: Arc<MediaLibrary>,
         gpu: Arc<MediaGpu>,
         revisions: FxHashMap<bae_model::PrimPath, i64>,
+<<<<<<< HEAD
         sources: FxHashMap<SourceKey, Result<Arc<FootageSource>, String>>,
         /// [`MediaLibrary::generation`] when `sources` were made.
         generation: u64,
+=======
+        sources: FxHashMap<SourceKey, Result<Arc<FootageSource>, super::OpenError>>,
+>>>>>>> 9af4860c0 (media,render,ui: render unsupported footage as colour bars instead of aborting export)
     }
 
     type Shared = (Weak<GpuContext>, Weak<MediaLibrary>, Weak<MediaGpu>);
@@ -972,7 +998,7 @@ mod imp {
             path: &Path,
             footage: &crate::input::FootageRef,
             depth: super::Depth,
-        ) -> Result<Option<Arc<dyn LayerSource>>, String> {
+        ) -> Result<Option<Arc<dyn LayerSource>>, super::OpenError> {
             let revision = footage.file_revision;
             if self
                 .revisions
@@ -992,19 +1018,29 @@ mod imp {
                 return entry.clone().map(|s| Some(s as Arc<dyn LayerSource>));
             }
             let info = if self.background {
-                self.library.preview_info(path, &options)
+                self.library
+                    .preview_info(path, &options)
+                    .map_err(|message| super::OpenError {
+                        unsupported_format: self
+                            .library
+                            .open_error_is_unsupported(path, options.psd_layer.map(|l| l.key)),
+                        message,
+                    })
             } else {
                 self.library
                     .source_info(path, &options)
                     .map(Some)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| super::OpenError {
+                        unsupported_format: matches!(e, MediaError::UnsupportedFormat(_)),
+                        message: e.to_string(),
+                    })
             };
             let source = match info {
                 Ok(Some(source)) => source,
                 Ok(None) => return Ok(None),
-                Err(message) => {
-                    self.sources.insert(key, Err(message.clone()));
-                    return Err(message);
+                Err(error) => {
+                    self.sources.insert(key, Err(error.clone()));
+                    return Err(error);
                 }
             };
             let entry = FootageSource::from_info(
@@ -1016,7 +1052,10 @@ mod imp {
                 source,
             )
             .map(Arc::new)
-            .map_err(|e| e.to_string());
+            .map_err(|e| super::OpenError {
+                message: e.to_string(),
+                unsupported_format: false,
+            });
             self.sources.insert(key, entry.clone());
             entry.map(|s| Some(s as Arc<dyn LayerSource>))
         }

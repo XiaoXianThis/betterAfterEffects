@@ -617,17 +617,18 @@ impl SourceResolver for Resolver<'_> {
             Ok(Some(source)) => Ok(Some(source)),
             Ok(None) => Err(crate::warming_up("a footage decoder")),
             // Not silently transparent (a codec the system lacks): AE's bars.
-            Err(message) => {
+            Err(err) => {
                 self.warnings.push(format!(
-                    "{message}; colour bars are drawn for {}",
-                    footage.name
+                    "{}; colour bars are drawn for {}",
+                    err.message, footage.name
                 ));
-                let note = if file.exists() {
-                    crate::footage::footage_failed
+                if !file.exists() {
+                    crate::footage::footage_missing(&file.display().to_string(), &err.message);
+                } else if err.unsupported_format {
+                    crate::footage::footage_unsupported(&file.display().to_string(), &err.message);
                 } else {
-                    crate::footage::footage_missing
-                };
-                note(&file.display().to_string(), &message);
+                    crate::footage::footage_failed(&file.display().to_string(), &err.message);
+                }
                 self.placeholder(footage).map(Some)
             }
         }
@@ -1631,7 +1632,7 @@ impl Renderer {
                     },
                     warnings,
                     effect_shortages: Vec::new(),
-                    footage_failures: Vec::new(),
+                    footage_failures,
                     undrawn_text,
                     incomplete: waits,
                     layer_times: Vec::new(),

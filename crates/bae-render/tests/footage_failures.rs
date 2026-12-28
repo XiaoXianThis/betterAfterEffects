@@ -347,3 +347,115 @@ fn bars_of_any_size_are_drawn() {
         assert_eq!(pixels.data[at..at + 4], [204, 204, 204, 255], "{size:?}");
     }
 }
+
+/// An unsupported media format on disk (such as `.swf`) exports as AE colour
+/// bars with a warning even when `stop_at_unreadable` is enabled (the Render
+/// Queue default), while a damaged file of a supported format still stops.
+#[cfg(feature = "media")]
+#[test]
+fn unsupported_format_exports_colour_bars_with_stop_at_unreadable() {
+    use bae_render::export::{ExportFormat, ExportJob, ExportSettings, export_frames};
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    const RATE: bae_model::FrameRate = bae_model::FrameRate::FPS_30;
+    let dir = tempfile::tempdir().unwrap();
+    let swf = dir.path().join("Zombie_Jackson.swf");
+    std::fs::write(&swf, b"FWS\x09\x10\x00\x00\x00not-flash-payload").unwrap();
+    let damaged = dir.path().join("damaged.mov");
+    std::fs::write(&damaged, b"not a movie at all").unwrap();
+
+    struct SingleFootage {
+        file: std::path::PathBuf,
+        name: String,
+    }
+    impl bae_render::CompEvaluator for SingleFootage {
+        fn evaluate(
+            &mut self,
+            _: &bae_model::Stage,
+            _: &PrimPath,
+            time: Time,
+        ) -> Result<RenderComp, RenderError> {
+            let mut c = RenderComp::new(p("/comps/shot"), 32, 32);
+            c.time = time;
+            let mut layer = RenderLayer::new(
+                p("/comps/shot/layers/clip"),
+                LayerContent::Footage(bae_render::FootageRef {
+                    asset: p("/assets/clip"),
+                    name: self.name.clone(),
+                    psd_layer: None,
+                    file_revision: 0,
+                    file: Some(self.file.clone()),
+                    size: Some([32, 32]),
+                    alphabetical: false,
+                    range: None,
+                    source_time: time,
+                    sequence: None,
+                    blend: None,
+                    pass: None,
+                    proxy_of: None,
+                    color: Default::default(),
+                }),
+            );
+            layer.time = time;
+            c.layers = vec![layer];
+            Ok(c)
+        }
+        fn attribute(
+            &mut self,
+            _: &bae_model::Stage,
+            _: &PrimPath,
+            _: &str,
+            _: Time,
+        ) -> Option<bae_model::Value> {
+            None
+        }
+    }
+
+    let times: Vec<_> = (0..3).map(|f| (Some(f), RATE.frame_to_time(f))).collect();
+    let run = |file: &std::path::Path, name: &str, out_pattern: &str| {
+        let mut settings = ExportSettings::new(ExportFormat::Png, dir.path().join(out_pattern));
+        settings.stop_at_unreadable = true;
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut eval = SingleFootage {
+            file: file.to_path_buf(),
+            name: name.into(),
+        };
+        export_frames(
+            &mut renderer,
+            &mut eval,
+            &ExportJob {
+                stage: &bae_model::Stage::new(),
+                comp: &p("/comps/shot"),
+                times: &times,
+                rate: RATE,
+                request: &RenderRequest::default(),
+                settings: &settings,
+                encoders: None,
+                preview: None,
+            },
+            None,
+            &mut |_| {},
+        )
+    };
+
+    // Unsupported format (.swf): succeeds with colour bars and reports failed_footage.
+    let report = run(&swf, "Zombie_Jackson.swf", "swf_####.png").unwrap();
+    assert_eq!(report.frames.len(), 3);
+    assert_eq!(report.failed_footage.len(), 1);
+    assert_eq!(report.failed_footage[0].file, swf.display().to_string());
+    assert_eq!(report.failed_footage[0].frames, [0, 1, 2]);
+    assert!(
+        report.failed_footage[0]
+            .message
+            .contains("unsupported media format"),
+        "{}",
+        report.failed_footage[0].message
+    );
+
+    // Damaged supported format (.mov): still stops the export.
+    assert!(matches!(
+        run(&damaged, "damaged.mov", "mov_####.png"),
+        Err(RenderError::UnreadableFootage { frame: 0, .. })
+    ));
+}

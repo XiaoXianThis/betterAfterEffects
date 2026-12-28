@@ -1424,10 +1424,11 @@ pub struct ExportSettings {
     /// (AE's names: `name.mov`, `name (2).mov`, `name (3).mov` …). Movies
     /// with sound are not split (AE).
     pub segment_bytes: Option<u64>,
-    /// Stop with an error at a frame whose footage is there but cannot be
-    /// read ([`RenderError::UnreadableFootage`]). Off, its colour bars are
-    /// written and [`ExportReport::failed_footage`] says so, as it always
-    /// does for footage that is missing.
+    /// Stop with an error at a frame whose footage is there and of a supported
+    /// format, but cannot be read ([`RenderError::UnreadableFootage`]). Off,
+    /// its colour bars are written and [`ExportReport::failed_footage`] says
+    /// so, as it always does for footage that is missing or in an unsupported
+    /// format (such as `.swf`).
     pub stop_at_unreadable: bool,
 }
 
@@ -2488,7 +2489,7 @@ impl Run<'_> {
         settings: &ExportSettings,
     ) -> Result<(), RenderError> {
         for f in &rendered.footage_failures {
-            if settings.stop_at_unreadable && !f.missing {
+            if settings.stop_at_unreadable && !f.missing && !f.unsupported {
                 return Err(RenderError::UnreadableFootage {
                     file: f.file.clone(),
                     frame: number,

@@ -1306,6 +1306,8 @@ struct Failure {
     held: bool,
     /// The Photoshop file was read, and has no such layer.
     gone: bool,
+    /// [`MediaError::UnsupportedFormat`] (e.g. `.swf`).
+    unsupported_format: bool,
 }
 
 impl std::fmt::Debug for MediaLibrary {
@@ -1351,6 +1353,16 @@ impl MediaLibrary {
     pub fn open_error(&self, path: &Path, layer: Option<LayerKey>) -> Option<String> {
         let of = (path.to_owned(), layer);
         Some(self.failed.lock().get(&of)?.why.clone())
+    }
+
+    /// Whether the last open failure for `path` was an unrecognized/unsupported
+    /// media format ([`MediaError::UnsupportedFormat`], e.g. `.swf`).
+    pub fn open_error_is_unsupported(&self, path: &Path, layer: Option<LayerKey>) -> bool {
+        let of = (path.to_owned(), layer);
+        self.failed
+            .lock()
+            .get(&of)
+            .is_some_and(|f| f.unsupported_format)
     }
 
     /// Whether something of `path` could not be read, and then whether that is because another
@@ -1400,6 +1412,7 @@ impl MediaLibrary {
             component: error.needs_component(),
             held: error.is_held(),
             gone: matches!(error, MediaError::NoLayer { .. }),
+            unsupported_format: matches!(error, MediaError::UnsupportedFormat(_)),
         };
         self.failed.lock().insert((path.to_owned(), layer), failure);
     }
