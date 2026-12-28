@@ -1008,6 +1008,7 @@ fn preview_form(ui: &mut Ui, session: &SharedSession, info: Option<&query::CompI
         }
     });
     ui.add_space(4.0);
+    widgets::checkbox(ui, &mut o.auto_drop_frames, tr("Auto Drop Frames"));
     widgets::checkbox(ui, &mut o.fullscreen, tr("Full Screen"));
     ui.add_space(6.0);
     ui.label(tr("On ({shortcut}) Stop:").replace("{shortcut}", tr(shortcut.name())));
@@ -1043,6 +1044,7 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("Play From", "播放自"),
     ("Start of Range", "范围开头"),
     ("Skip", "跳过"),
+    ("Auto Drop Frames", "自动丢帧"),
     ("Full Screen", "全屏"),
     ("On ({shortcut}) Stop:", "点击 ({shortcut}) 停止："),
     ("Numpad 0", "数字小键盘 0"),
