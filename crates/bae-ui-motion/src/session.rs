@@ -351,6 +351,9 @@ pub struct PreviewProfiles {
     pub selected: PreviewShortcut,
     /// Prefer an open Active Camera view when previewing a 3D composition.
     pub favor_active_camera: bool,
+    /// Show the green RAM cache indicator bar under the timeline work area.
+    #[serde(default)]
+    pub show_cache_bar: bool,
     pub profiles: [PreviewOptions; 3],
 }
 
@@ -359,6 +362,7 @@ impl Default for PreviewProfiles {
         Self {
             selected: PreviewShortcut::Space,
             favor_active_camera: true,
+            show_cache_bar: false,
             profiles: PreviewShortcut::ALL.map(PreviewShortcut::defaults),
         }
     }
@@ -3063,6 +3067,22 @@ mod tests {
                 assert!(shown.len() >= 5, "should still display frames ({what})");
             }
         }
+    }
+
+    #[test]
+    fn preview_cache_bar_defaults_hidden_and_round_trips() {
+        let defaults = PreviewProfiles::default();
+        assert!(!defaults.show_cache_bar);
+        // Saved workspaces predating `show_cache_bar` default to hidden.
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        legacy.as_object_mut().unwrap().remove("show_cache_bar");
+        let restored: PreviewProfiles = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.show_cache_bar);
+        let mut enabled = defaults;
+        enabled.show_cache_bar = true;
+        let saved = serde_json::to_value(&enabled).unwrap();
+        let restored: PreviewProfiles = serde_json::from_value(saved).unwrap();
+        assert!(restored.show_cache_bar);
     }
 
     /// The comp's viewer is not on screen: nothing would ever be drawn, and

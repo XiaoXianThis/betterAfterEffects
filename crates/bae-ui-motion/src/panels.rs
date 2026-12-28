@@ -1010,6 +1010,10 @@ fn preview_form(ui: &mut Ui, session: &SharedSession, info: Option<&query::CompI
     ui.add_space(4.0);
     widgets::checkbox(ui, &mut o.auto_drop_frames, tr("Auto Drop Frames"));
     widgets::checkbox(ui, &mut o.fullscreen, tr("Full Screen"));
+    let mut show_cache_bar = session.lock().preview.show_cache_bar;
+    if widgets::checkbox(ui, &mut show_cache_bar, tr("Show Cache Indicators")).changed() {
+        session.lock().preview.show_cache_bar = show_cache_bar;
+    }
     ui.add_space(6.0);
     ui.label(tr("On ({shortcut}) Stop:").replace("{shortcut}", tr(shortcut.name())));
     widgets::checkbox(ui, &mut o.play_cached, tr("If caching, play cached frames"));

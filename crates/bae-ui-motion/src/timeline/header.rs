@@ -654,17 +654,17 @@ impl TimelinePanel {
             );
             f += step;
         }
-        if self.display.cache {
-            // Green segments under the work area bar, one per cached run (AE-UI-064).
-            for span in session
-                .lock()
-                .cached_frames(&info.path, cx.stage.revision())
-            {
-                p.hline(
-                    axis.x(span.start)..=axis.x(span.end),
-                    wa.bottom() + 2.5,
-                    Stroke::new(3.0, egui::Color32::from_rgb(0x10, 0xc0, 0x20)),
-                );
+        {
+            let s = session.lock();
+            if s.preview.show_cache_bar {
+                // Green segments under the work area bar, one per cached run (AE-UI-064).
+                for span in s.cached_frames(&info.path, cx.stage.revision()) {
+                    p.hline(
+                        axis.x(span.start)..=axis.x(span.end),
+                        wa.bottom() + 2.5,
+                        Stroke::new(3.0, egui::Color32::from_rgb(0x10, 0xc0, 0x20)),
+                    );
+                }
             }
         }
         // Interaction: the ruler (CTI), beside the work area bar too, then the bar over it.

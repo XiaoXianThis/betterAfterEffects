@@ -3,7 +3,6 @@ use super::*;
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Display {
-    pub cache: bool,
     pub rectified: bool,
     pub live: bool,
     pub indices: bool,
@@ -12,7 +11,6 @@ pub(super) struct Display {
 impl Default for Display {
     fn default() -> Self {
         Self {
-            cache: true,
             rectified: true,
             live: true,
             indices: false,
@@ -37,7 +35,10 @@ impl TimelinePanel {
         ui.separator();
         self.columns.menu(ui);
         ui.separator();
-        ui.checkbox(&mut self.display.cache, tr("Show Cache Indicators"));
+        ui.checkbox(
+            &mut session.lock().preview.show_cache_bar,
+            tr("Show Cache Indicators"),
+        );
         ui.separator();
         ui.checkbox(&mut self.display.rectified, tr("Rectified Audio Waveforms"));
         ui.separator();
