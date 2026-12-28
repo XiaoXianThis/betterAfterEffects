@@ -563,6 +563,9 @@ pub struct Session {
     /// Automatically key animatable UI value edits.
     pub auto_key: bool,
     pub(crate) held_viewer_time: Option<(PrimPath, Time)>,
+    /// Whether the user is actively scrubbing the Timeline CTI or timecode,
+    /// so viewers enable Fast Previews (Adaptive Resolution) while dragging.
+    pub(crate) cti_scrubbing: bool,
     /// While following someone (Window ▸ Collaborators): the comp and time
     /// [`crate::presence::follow`] last put the view on; the user's own move
     /// away from it stops following.
@@ -901,6 +904,7 @@ impl Session {
             loading_lut: _,
             auto_key: _,
             held_viewer_time: _,
+            cti_scrubbing: _,
             follow_view: _,
             my_pointer: _,
             channel_frame: _,

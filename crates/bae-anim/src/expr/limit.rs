@@ -7,9 +7,9 @@
 //! gets little time from then on, on every thread, until it does come to one:
 //! what it loops over may have been changed.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,11 +49,62 @@ struct Spent {
     time: Duration,
     looked: Option<Instant>,
     over: bool,
+    cancelled: bool,
+}
+
+#[derive(Clone)]
+struct CancelState {
+    token: Arc<AtomicU64>,
+    expected: u64,
+    triggered: bool,
 }
 
 thread_local! {
     /// Of the innermost expression that is running.
     static SPENT: Cell<Option<Spent>> = const { Cell::new(None) };
+    /// Optional cooperative cancellation token installed for the current evaluation.
+    static CANCEL: RefCell<Option<CancelState>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with a cooperative cancellation token. When `token.load(Relaxed)`
+/// diverges from `expected`, running expressions stop at the next `spend()`
+/// check without recording endless-loop errors. Returns `(result, cancelled)`.
+pub fn with_cancel<R>(token: &Arc<AtomicU64>, expected: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    struct Guard(Option<CancelState>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CANCEL.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = CANCEL.with(|c| {
+        c.borrow_mut().replace(CancelState {
+            token: Arc::clone(token),
+            expected,
+            triggered: false,
+        })
+    });
+    let _guard = Guard(prev);
+    let result = f();
+    let cancelled = CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|s| s.triggered || s.token.load(Ordering::Relaxed) != s.expected)
+    });
+    (result, cancelled)
+}
+
+/// Whether the active cancellation token (if any) has been invalidated.
+pub(crate) fn is_cancelled() -> bool {
+    CANCEL.with(|c| {
+        let mut slot = c.borrow_mut();
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if !state.triggered && state.token.load(Ordering::Relaxed) != state.expected {
+            state.triggered = true;
+        }
+        state.triggered
+    })
 }
 
 /// Sources that did not come to an end, and how many.
@@ -81,8 +132,15 @@ fn set_endless(source: &Arc<str>, endless: bool) {
 /// `turns` more were made. `true`: that is it, the expression has to stop.
 pub(crate) fn spend(turns: u64) -> bool {
     let Some(mut spent) = SPENT.get() else {
+        // Never interrupt QuickJS runtime/prelude initialization outside a
+        // running user expression.
         return false;
     };
+    if is_cancelled() {
+        spent.cancelled = true;
+        SPENT.set(Some(spent));
+        return true;
+    }
     let now = Instant::now();
     let step = spent.looked.map_or(Duration::ZERO, |at| now - at);
     spent.looked = Some(now);
@@ -113,6 +171,7 @@ impl<'a> Running<'a> {
             time: Duration::ZERO,
             looked: None,
             over: false,
+            cancelled: false,
         };
         SPENT.set(Some(match outer {
             _ if again => anew(AGAIN),
@@ -126,9 +185,14 @@ impl<'a> Running<'a> {
         }
     }
 
-    /// It was stopped.
+    /// It was stopped by the endless-loop limit (not cooperative cancellation).
     pub(crate) fn is_over(&self) -> bool {
-        SPENT.get().is_some_and(|s| s.over)
+        SPENT.get().is_some_and(|s| s.over && !s.cancelled)
+    }
+
+    /// It was stopped by cooperative cancellation.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        SPENT.get().is_some_and(|s| s.cancelled) || is_cancelled()
     }
 }
 
@@ -137,6 +201,13 @@ impl Drop for Running<'_> {
         let Some(spent) = SPENT.replace(self.outer) else {
             return;
         };
+        if spent.cancelled {
+            if let Some(mut outer) = self.outer {
+                outer.cancelled = true;
+                SPENT.set(Some(outer));
+            }
+            return;
+        }
         if spent.over != self.again {
             set_endless(self.source, spent.over);
         }
@@ -156,5 +227,28 @@ impl Drop for Running<'_> {
             outer = spent;
         }
         SPENT.set(Some(outer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_stops_immediately_without_marking_endless() {
+        let token = Arc::new(AtomicU64::new(1));
+        let source: Arc<str> = Arc::from("for (let i = 0; i < 1e9; i++) {}");
+        let (stopped, cancelled) = with_cancel(&token, 1, || {
+            let running = Running::start(&source);
+            assert!(!spend(4096));
+            token.store(2, Ordering::Relaxed);
+            let hit = spend(4096);
+            assert!(running.is_cancelled());
+            assert!(!running.is_over());
+            hit
+        });
+        assert!(stopped);
+        assert!(cancelled);
+        assert!(!is_endless(&source));
     }
 }

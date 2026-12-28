@@ -3423,8 +3423,14 @@ impl Evaluator {
                 reuse
             });
         let mut out = self.evaluate_compiled(stage, &compiled, (time, time), reuse);
+        if crate::expr::limit::is_cancelled() {
+            return Ok(Arc::new(out));
+        }
         self.evaluate_precomps(stage, comp, &mut out, &mut Vec::new(), &[]);
         let out = Arc::new(out);
+        if crate::expr::limit::is_cancelled() {
+            return Ok(out);
+        }
         if self.last.len() == KEPT_EVALUATIONS {
             self.last.remove(0);
         }

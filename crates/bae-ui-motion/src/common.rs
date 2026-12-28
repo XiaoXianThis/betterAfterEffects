@@ -1537,6 +1537,29 @@ pub(crate) fn current_value(
         .or_else(|| essential_value(eval, stage, path, attr, t))
 }
 
+/// Non-blocking panel lookup for an attribute at comp time `t`.
+///
+/// Attributes without an active expression evaluate inline (pure keyframe
+/// interpolation). Attributes with an active expression read from the shared
+/// background [`crate::async_eval::AsyncEval`] worker when registered, so slow
+/// or looping expressions never stall the UI thread.
+pub(crate) fn panel_value(
+    resources: &Resources,
+    eval: &mut Evaluator,
+    stage: &Stage,
+    path: &PrimPath,
+    attr: &str,
+    t: Time,
+    ctx: Option<&egui::Context>,
+) -> Option<Value> {
+    if crate::async_eval::AsyncEval::has_active_expression(stage, path, attr)
+        && let Some(async_eval) = resources.get::<crate::async_eval::AsyncEval>()
+    {
+        return async_eval.attr_value(stage, path, attr, t, ctx);
+    }
+    current_value(eval, stage, path, attr, t)
+}
+
 /// A pre-comp layer's Essential Property without a value of its own: the
 /// published property's value at the matching time in the pre-comp.
 fn essential_value(

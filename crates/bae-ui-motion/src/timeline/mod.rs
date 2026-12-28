@@ -552,6 +552,9 @@ pub struct TimelinePanel {
     /// The work area bar, for tests.
     #[cfg(test)]
     pub(crate) last_work_area: Option<Rect>,
+    /// The X position where the CTI body line was painted on the last frame, for tests.
+    #[cfg(test)]
+    pub(crate) last_cti_x: Option<f32>,
     /// The Time Navigator bar, for tests.
     #[cfg(test)]
     pub(crate) last_navigator: Option<Rect>,
@@ -1762,7 +1765,7 @@ impl TimelinePanel {
             ui.input(|i| (i.pointer.interact_pos().map(|p| p.x), i.modifiers.shift));
         self.marker_plan = self.plan_marker_drag(stage, &info, &axis, now, pointer_x, shift);
         self.bar_plan = self.plan_bar_drag(stage, &info, &axis, now, pointer_x, shift);
-        self.header(ui, cx, &session, &info, head, colrow, cols, &axis, now);
+        let now = self.header(ui, cx, &session, &info, head, colrow, cols, &axis, now);
 
         // Share one parent menu across the visible rows.
         let layers = self.layer_list(stage, &info.path);
@@ -2241,6 +2244,10 @@ impl TimelinePanel {
             }
         }
         let x = axis.x(now);
+        #[cfg(test)]
+        {
+            self.last_cti_x = Some(x);
+        }
         p.vline(x, cti_body.y_range(), Stroke::new(1.0, color::PLAYHEAD));
 
         let switches_x = [Column::Switches, Column::Modes]

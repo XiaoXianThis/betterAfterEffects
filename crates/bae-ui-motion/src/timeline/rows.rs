@@ -1380,7 +1380,17 @@ impl TimelinePanel {
             .lock()
             .preview_value(path, attr)
             .cloned()
-            .or_else(|| common::current_value(self.eval.get(cx.stage), stage, path, attr, now));
+            .or_else(|| {
+                common::panel_value(
+                    cx.resources,
+                    self.eval.get(cx.stage),
+                    stage,
+                    path,
+                    attr,
+                    now,
+                    Some(ui.ctx()),
+                )
+            });
         if let Some(media) = &media {
             let vr = Rect::from_min_max(
                 pos2(l + cols.x(Column::Switches), rect.top()),

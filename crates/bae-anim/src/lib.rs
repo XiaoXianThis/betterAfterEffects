@@ -51,6 +51,7 @@ pub use evaluated::{
     LayerSource, LayerSwitches, LightFalloff, LightState, LightType, MaskMotionBlur, MaterialState,
     MeshState, OuterLayer, Pace, ReadPrecomp, TextAnchor, TextPathOptions, TrackMatte,
 };
+pub use expr::limit::with_cancel;
 pub use expr::prewarm as prewarm_expressions;
 pub use expr::rewrite::{ExpressionToken, expression_tokens};
 #[doc(hidden)]

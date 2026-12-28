@@ -62,7 +62,17 @@ fn prop_line(
             .lock()
             .preview_value(path, attr)
             .cloned()
-            .or_else(|| common::current_value(eval.get(cx.stage), stage, path, attr, now));
+            .or_else(|| {
+                common::panel_value(
+                    cx.resources,
+                    eval.get(cx.stage),
+                    stage,
+                    path,
+                    attr,
+                    now,
+                    Some(ui.ctx()),
+                )
+            });
         if let Some(v) = value {
             let id = ui.id().with(("prop", path.as_str(), attr));
             let expression = spec.expression.as_ref().is_some_and(|e| e.enabled);
@@ -318,7 +328,17 @@ fn prop_row(
                 .lock()
                 .preview_value(path, attr)
                 .cloned()
-                .or_else(|| common::current_value(eval.get(cx.stage), stage, path, attr, now));
+                .or_else(|| {
+                    common::panel_value(
+                        cx.resources,
+                        eval.get(cx.stage),
+                        stage,
+                        path,
+                        attr,
+                        now,
+                        Some(ui.ctx()),
+                    )
+                });
             if let Some(v) = value {
                 let id = ui.id().with(("prop", path.as_str(), attr));
                 let expression = spec.expression.as_ref().is_some_and(|e| e.enabled);

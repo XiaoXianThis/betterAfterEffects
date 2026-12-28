@@ -452,3 +452,67 @@ fn pointers_show_on_rows_at_their_time() {
         Some(PointerAt::Timeline { prop: Some((p, a)), .. }) if p == layer && a == ROT
     ));
 }
+
+#[test]
+fn ruler_scrub_follows_pointer_on_press_and_same_frame() {
+    let mut h = H::new();
+    let comp = h.comp.clone();
+    let mut tl = h.bars();
+    h.frame(&mut tl, Vec::new(), Modifiers::NONE);
+    let ruler_y = tl.last_work_area.unwrap().top() - 8.0;
+    let at_3s = pos2(x_of(&tl, 3.0), ruler_y);
+
+    // Primary press alone (before releasing or exceeding egui's 6 pt drag threshold)
+    // immediately moves the CTI and paints it at the new position in the same frame.
+    h.frame(
+        &mut tl,
+        vec![
+            Event::PointerMoved(at_3s),
+            Event::PointerButton {
+                pos: at_3s,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    let t_press = h.session().lock().time(&comp);
+    assert!(
+        (t_press.as_seconds() - 3.0).abs() < 0.05,
+        "CTI should jump on press, got {t_press:?}"
+    );
+    assert!(h.session().lock().cti_scrubbing);
+    let expected_x = tl.last_axis.unwrap().x(t_press);
+    assert!(
+        (tl.last_cti_x.unwrap() - expected_x).abs() < 0.5,
+        "CTI line should be painted at the updated time in the same frame"
+    );
+
+    // Small drag (3 pt, below egui's 6 pt drag threshold) still follows in the same frame.
+    let nudged = pos2(at_3s.x + 3.0, ruler_y);
+    h.frame(&mut tl, vec![Event::PointerMoved(nudged)], Modifiers::NONE);
+    let t_nudged = h.session().lock().time(&comp);
+    assert!(
+        t_nudged > t_press,
+        "CTI should follow small sub-threshold drag: {t_nudged:?} vs {t_press:?}"
+    );
+    let expected_nudged_x = tl.last_axis.unwrap().x(t_nudged);
+    assert!(
+        (tl.last_cti_x.unwrap() - expected_nudged_x).abs() < 0.5,
+        "CTI line should stay aligned on the same frame during small drag"
+    );
+
+    // Release ends CTI scrubbing.
+    h.frame(
+        &mut tl,
+        vec![Event::PointerButton {
+            pos: nudged,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(!h.session().lock().cti_scrubbing);
+}

@@ -325,7 +325,10 @@ impl TimelinePanel {
             // Bar and work-area drags finish in their own widgets; if the row
             // scrolled out of view, drop the drag instead of leaving it stuck.
             Some(Drag::Cti | Drag::WorkArea { .. } | Drag::MarkerFromBin) if released => {
-                self.drag = None
+                if matches!(self.drag, Some(Drag::Cti)) {
+                    session.lock().cti_scrubbing = false;
+                }
+                self.drag = None;
             }
             _ => {}
         }

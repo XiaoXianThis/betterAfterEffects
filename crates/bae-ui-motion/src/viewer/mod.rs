@@ -889,6 +889,10 @@ impl CompositionViewer {
                 .filter(|(p, _)| p == &info.path)
                 .map_or_else(|| s.time(&info.path), |(_, t)| *t)
         };
+        if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+            let overrides = session.lock().live_overrides(cx.stage);
+            return async_eval.evaluate_comp(cx.stage, &info.path, time, overrides, None, None);
+        }
         live_evaluator(&mut self.eval, cx, session)
             .evaluate_comp_shared(cx.stage, &info.path, time)
             .ok()
@@ -1305,6 +1309,7 @@ impl Panel for CompositionViewer {
             let mut s = session.lock();
             if !ui.input(|i| i.pointer.primary_down()) {
                 s.held_viewer_time = None;
+                s.cti_scrubbing = false;
             }
             s.held_viewer_time
                 .as_ref()
@@ -1547,7 +1552,10 @@ impl Panel for CompositionViewer {
             }
         };
         // Fast Previews while something is dragged.
-        let interacting = resp.dragged() || self.select.busy() || session.lock().scrub.is_some();
+        let interacting = resp.dragged()
+            || self.select.busy()
+            || session.lock().scrub.is_some()
+            || session.lock().cti_scrubbing;
         if let Some(g) = self.gpu.as_ref() {
             self.adaptive.observe(&info.path, g.take_cost());
         }
@@ -1961,32 +1969,49 @@ impl Panel for CompositionViewer {
         let live = session.lock().live_overrides(cx.stage);
         let with_edits = follow::merged(&live, &edits);
         let mut follow = self.followers.follow();
-        let eval = self.eval.get(cx.stage);
-        eval.set_overrides(match follow {
-            true => with_edits.clone(),
-            false => live,
-        });
-        if let Some(g) = &self.gpu
-            && !eval
-                .image_samples()
-                .is_some_and(|s| std::sync::Arc::ptr_eq(s, g.samples()))
-        {
-            eval.set_image_samples(Some(g.samples().clone()));
-        }
+        let active_overrides = if follow { with_edits.clone() } else { live };
+        let samples = self.gpu.as_ref().map(|g| g.samples().clone());
         // The evaluation of the last frame when nothing changed since, and
         // after an edit only the layers it touched evaluated again; shared
         // with the live renderer, copied only when drags change it here.
-        let mut comp = match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
-            Ok(c) => c,
-            Err(e) => {
-                ui.painter().text(
-                    area.center(),
-                    Align2::CENTER_CENTER,
-                    e.to_string(),
-                    theme::body(),
-                    color::TEXT_DIM,
-                );
-                return;
+        let mut comp = if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>()
+        {
+            match async_eval.evaluate_comp(
+                cx.stage,
+                &info.path,
+                time,
+                active_overrides,
+                samples.clone(),
+                Some(ui.ctx()),
+            ) {
+                Some(c) => c,
+                None => {
+                    bar::bottom_bar(ui, cx, bar, self, &info, time, mag, &session, None);
+                    return;
+                }
+            }
+        } else {
+            let eval = self.eval.get(cx.stage);
+            eval.set_overrides(active_overrides);
+            if let Some(samples) = &samples
+                && !eval
+                    .image_samples()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, samples))
+            {
+                eval.set_image_samples(Some(samples.clone()));
+            }
+            match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
+                Ok(c) => c,
+                Err(e) => {
+                    ui.painter().text(
+                        area.center(),
+                        Align2::CENTER_CENTER,
+                        e.to_string(),
+                        theme::body(),
+                        color::TEXT_DIM,
+                    );
+                    return;
+                }
             }
         };
         // Expression errors at this time: the banner and the timeline's icons.
@@ -2017,8 +2042,22 @@ impl Panel for CompositionViewer {
         }
         let now = std::time::Instant::now();
         if !edits.is_empty() && self.followers.due(now) {
-            eval.set_overrides(with_edits);
-            if let Ok(evaluated) = eval.evaluate_comp_shared(cx.stage, &info.path, time) {
+            let evaluated =
+                if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                    async_eval.evaluate_comp(
+                        cx.stage,
+                        &info.path,
+                        time,
+                        with_edits,
+                        samples,
+                        Some(ui.ctx()),
+                    )
+                } else {
+                    let eval = self.eval.get(cx.stage);
+                    eval.set_overrides(with_edits);
+                    eval.evaluate_comp_shared(cx.stage, &info.path, time).ok()
+                };
+            if let Some(evaluated) = evaluated {
                 follow::look(&mut self.followers, evaluated, &mut comp, now);
                 follow = self.followers.follow();
             }
@@ -2511,7 +2550,7 @@ impl Panel for CompositionViewer {
         particle_guides::paint(
             &clip,
             cx.stage,
-            eval,
+            self.eval.get(cx.stage),
             &comp,
             &view,
             &selected,
