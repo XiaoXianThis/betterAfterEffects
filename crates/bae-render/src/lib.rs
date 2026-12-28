@@ -96,6 +96,7 @@ pub use export::{
 };
 pub use geom::{IRect, Rect};
 pub use gpu::CompositorWarmUp;
+pub use gpu_timer::LayerTimesCallback;
 pub use graph::EffectFrame;
 pub use graph::{RenderGraph, SourceResolver};
 pub use input::{

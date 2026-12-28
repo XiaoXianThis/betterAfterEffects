@@ -57,10 +57,14 @@ struct Request {
     repaint: Option<egui::Context>,
 }
 
+type LayerEvalTimes = Arc<[(PrimPath, Duration)]>;
+
 struct CachedResult {
     key: EvalKey,
     comp: Arc<EvaluatedComp>,
     attrs: HashMap<(PrimPath, String), Value>,
+    eval_time: Duration,
+    layer_times: Option<LayerEvalTimes>,
 }
 
 #[derive(Default)]
@@ -69,6 +73,7 @@ struct State {
     in_flight: Option<EvalKey>,
     current: Option<CachedResult>,
     last_by_comp: HashMap<PrimPath, Arc<EvaluatedComp>>,
+    last_timings_by_comp: HashMap<PrimPath, (Duration, Option<LayerEvalTimes>)>,
     last_attrs: HashMap<(PrimPath, String), Value>,
     watched_attrs: HashMap<PrimPath, HashSet<(PrimPath, String)>>,
     last_duration: Duration,
@@ -118,6 +123,21 @@ impl AsyncEval {
         query::attr_spec(stage, path, attr)
             .and_then(|spec| spec.expression.as_ref())
             .is_some_and(|expr| expr.enabled && !expr.source.trim().is_empty())
+    }
+
+    /// Returns the most recent composition evaluation duration and per-layer
+    /// evaluation times recorded for `comp` without blocking.
+    pub(crate) fn comp_eval_timings(
+        &self,
+        comp: &PrimPath,
+    ) -> Option<(Duration, Option<LayerEvalTimes>)> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = &state.current
+            && cur.key.comp == *comp
+        {
+            return Some((cur.eval_time, cur.layer_times.clone()));
+        }
+        state.last_timings_by_comp.get(comp).cloned()
     }
 
     /// Non-blocking evaluation of `comp` at `time` for the UI thread.
@@ -361,6 +381,7 @@ impl AsyncEval {
 
 fn worker_loop(inner: Arc<Inner>) {
     let mut evaluator = Evaluator::new();
+    evaluator.set_measure_layer_times(true);
     let mut stage_state: Option<(PreviewSnapshot, Stage)> = None;
 
     loop {
@@ -430,6 +451,8 @@ fn worker_loop(inner: Arc<Inner>) {
 
         let (result, cancelled) = bae_anim::with_cancel(&inner.epoch, req.epoch, || {
             let comp = evaluator.evaluate_comp_shared(stage, &req.key.comp, req.key.time)?;
+            let comp_eval_time = evaluator.last_eval_time();
+            let comp_layer_times = evaluator.last_layer_times_shared();
             let mut attrs = HashMap::new();
             for (path, attr) in &req.watched {
                 if inner.epoch.load(Ordering::Relaxed) != req.epoch {
@@ -442,7 +465,7 @@ fn worker_loop(inner: Arc<Inner>) {
                     attrs.insert((path.clone(), attr.clone()), v);
                 }
             }
-            Ok::<_, bae_anim::EvalError>((comp, attrs))
+            Ok::<_, bae_anim::EvalError>((comp, attrs, comp_eval_time, comp_layer_times))
         });
         let elapsed = started.elapsed();
 
@@ -452,17 +475,22 @@ fn worker_loop(inner: Arc<Inner>) {
             state.in_flight = None;
             if !cancelled {
                 state.last_duration = elapsed;
-                if let Ok((comp, attrs)) = result {
+                if let Ok((comp, attrs, eval_time, layer_times)) = result {
                     for (k, v) in &attrs {
                         state.last_attrs.insert(k.clone(), v.clone());
                     }
                     state
                         .last_by_comp
                         .insert(req.key.comp.clone(), comp.clone());
+                    state
+                        .last_timings_by_comp
+                        .insert(req.key.comp.clone(), (eval_time, layer_times.clone()));
                     state.current = Some(CachedResult {
                         key: req.key,
                         comp,
                         attrs,
+                        eval_time,
+                        layer_times,
                     });
                     repaint = req.repaint;
                 }

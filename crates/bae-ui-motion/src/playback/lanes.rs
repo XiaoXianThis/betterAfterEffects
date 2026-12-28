@@ -276,13 +276,16 @@ impl Evaluate {
         epoch: u64,
         time: Time,
         stride: i64,
+        measure: bool,
     ) -> Result<Job, String> {
         let stage = &version.stage;
+        self.eval.set_measure_layer_times(measure);
         let (started, had) = (Instant::now(), bae_platform::process::thread_cpu_time());
         let (mut comp, mut rc, mut reads) = self.evaluate(stage, time)?;
+        let mut eval_time = started.elapsed();
         self.share = had
             .zip(bae_platform::process::thread_cpu_time())
-            .map(|(had, has)| (has.saturating_sub(had), started.elapsed()));
+            .map(|(had, has)| (has.saturating_sub(had), eval_time));
         // sampleImage: not an interactive thread, so it waits for the sampled
         // pixels (as export does) and evaluates again.
         for _ in 0..bae_anim::SAMPLE_ROUNDS {
@@ -301,8 +304,15 @@ impl Evaluate {
                 .read_samples(stage, &rc, &self.samples)
                 .and_then(|()| sampler.renderer.wait_samples(&self.samples))
                 .map_err(|e| e.to_string())?;
+            let reeval = Instant::now();
             (comp, rc, reads) = self.evaluate(stage, time)?;
+            eval_time += reeval.elapsed();
         }
+        let eval_layer_times = if measure {
+            self.eval.last_layer_times().to_vec()
+        } else {
+            Vec::new()
+        };
         Ok(Job {
             stride,
             disk_revision: version.disk_revision,
@@ -317,6 +327,8 @@ impl Evaluate {
             } else {
                 reads
             },
+            eval_time,
+            eval_layer_times,
         })
     }
 
@@ -618,7 +630,7 @@ fn run_lane(
                     local.retarget(&scene);
                     // (An error comes again with the frame itself.)
                     let done = local
-                        .frame(version, epoch, time, 1)
+                        .frame(version, epoch, time, 1, false)
                         .and_then(|job| local.plan(job, None, Vec::new()).map(drop));
                     tracing::debug!(
                         "playback: {} compiled in {:.0} ms ({})",
@@ -666,11 +678,16 @@ fn run_lane(
                 version.stage.clone(),
                 shared.state.lock().unwrap().soon(time),
             );
-            let prepared = local.frame(version, epoch, time, stride).and_then(|job| {
-                // Superseded meanwhile: no graph for it.
-                let soon = soon.clone();
-                wanted().then(|| local.plan(job, disk, soon)).transpose()
-            });
+            let measure = shared
+                .measure_layer_times
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let prepared = local
+                .frame(version, epoch, time, stride, measure)
+                .and_then(|job| {
+                    // Superseded meanwhile: no graph for it.
+                    let soon = soon.clone();
+                    wanted().then(|| local.plan(job, disk, soon)).transpose()
+                });
             knows.store(comp, Ordering::Relaxed);
             match prepared {
                 Ok(Some(planned)) => {

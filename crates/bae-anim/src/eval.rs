@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use bae_model::{
     AttrSpec, BezierPath, FrameRate, LayerKind, PrimPath, PrimType, PrimView, SoloGroup, Stage,
@@ -2223,6 +2224,7 @@ impl CompiledComp {
         comp_id: usize,
         js: Option<&Ctx<'_>>,
         reuse: Option<Reuse>,
+        mut layer_times: Option<&mut [Duration]>,
     ) -> EvaluatedComp {
         let n = self.layers.len();
         let mut kept = reuse.unwrap_or_default();
@@ -2263,7 +2265,13 @@ impl CompiledComp {
                 props.len(),
                 |k| {
                     let (i, e) = props[k];
+                    let started = layer_times.is_some().then(Instant::now);
                     expr::evaluate(js.expect("js"), &cx_of(i), e);
+                    if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                        && let Some(slot) = times.get_mut(i)
+                    {
+                        *slot += started.elapsed();
+                    }
                 },
                 |k| {
                     let (i, e) = props[k];
@@ -2297,6 +2305,7 @@ impl CompiledComp {
                     l.mesh = None;
                     return l;
                 }
+                let started = layer_times.is_some().then(Instant::now);
                 let lt = layer.timing.layer_time(time);
                 let cx = Cx {
                     comp: comp_id,
@@ -2308,7 +2317,7 @@ impl CompiledComp {
                 let active = layer.timing.is_active(frame);
                 let visible = shown(layer, active);
                 let tf = sample_transform(layer, &cx);
-                EvaluatedLayer {
+                let evaluated = EvaluatedLayer {
                     pace: Pace::Unknown,
                     stays: None,
                     path: layer.path.clone(),
@@ -2372,7 +2381,13 @@ impl CompiledComp {
                     mesh: None,
                     depends_on: Vec::new(),
                     read_precomps: Vec::new(),
+                };
+                if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                    && let Some(slot) = times.get_mut(i)
+                {
+                    *slot += started.elapsed();
                 }
+                evaluated
             })
             .collect();
 
@@ -2380,6 +2395,7 @@ impl CompiledComp {
         // value for every text unit.
         for (i, layer) in self.layers.iter().enumerate() {
             if layer.live_selectors && sampled[i] {
+                let started = layer_times.is_some().then(Instant::now);
                 let cx = Cx {
                     comp: comp_id,
                     layer: i,
@@ -2394,6 +2410,11 @@ impl CompiledComp {
                     &cx,
                     text.as_deref().unwrap_or(""),
                 );
+                if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                    && let Some(slot) = times.get_mut(i)
+                {
+                    *slot += started.elapsed();
+                }
             }
         }
 
@@ -2415,6 +2436,7 @@ impl CompiledComp {
         }
         // Camera / light state needs the final world matrices.
         for (i, layer) in self.layers.iter().enumerate() {
+            let started = layer_times.is_some().then(Instant::now);
             let cx = Cx {
                 comp: comp_id,
                 layer: i,
@@ -2581,6 +2603,11 @@ impl CompiledComp {
                     background_opacity: lg.background_opacity.f64(&cx),
                     background_blur: lg.background_blur.f64(&cx),
                 });
+            }
+            if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                && let Some(slot) = times.get_mut(i)
+            {
+                *slot += started.elapsed();
             }
         }
 
@@ -3069,6 +3096,12 @@ pub struct Evaluator {
     /// [`KEPT_EVALUATIONS`], the latest last): switching between a few comps
     /// does not evaluate each of them again.
     last: Vec<Last>,
+    /// Measure per-layer evaluation times during top-level comp evaluations.
+    measure_layer_times: bool,
+    /// Per-layer evaluation time from the last top-level comp evaluation.
+    last_layer_times: Option<Arc<[(PrimPath, Duration)]>>,
+    /// Wall-clock duration of the last top-level comp evaluation.
+    last_eval_time: Duration,
 }
 
 /// Evaluations [`Evaluator::evaluate_comp_shared`] keeps, one per comp.
@@ -3090,11 +3123,39 @@ struct Last {
     edited: bool,
     /// `sampleImage` was still waiting for pixels after it.
     waiting: bool,
+    /// Per-layer evaluation time recorded when `out` was evaluated.
+    layer_times: Option<Arc<[(PrimPath, Duration)]>>,
+    /// Total evaluation duration recorded when `out` was evaluated.
+    eval_time: Duration,
 }
 
 impl Evaluator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables per-layer evaluation timing (expressions, curves,
+    /// and nested pre-comps) for the Render Time column.
+    pub fn set_measure_layer_times(&mut self, on: bool) {
+        self.measure_layer_times = on;
+    }
+
+    /// Per-layer evaluation times from the most recent top-level composition
+    /// evaluation, when [`Self::set_measure_layer_times`] was enabled.
+    pub fn last_layer_times(&self) -> &[(PrimPath, Duration)] {
+        self.last_layer_times.as_deref().unwrap_or(&[])
+    }
+
+    /// Shared per-layer evaluation times from the most recent top-level
+    /// composition evaluation.
+    pub fn last_layer_times_shared(&self) -> Option<Arc<[(PrimPath, Duration)]>> {
+        self.last_layer_times.clone()
+    }
+
+    /// Total wall-clock time of the most recent top-level composition
+    /// evaluation.
+    pub fn last_eval_time(&self) -> Duration {
+        self.last_eval_time
     }
 
     /// Serves `sampleImage` from `samples` (without one it reads transparent
@@ -3200,7 +3261,20 @@ impl Evaluator {
         comp: &PrimPath,
         time: Time,
     ) -> Result<EvaluatedComp, EvalError> {
-        self.evaluate_nested(stage, comp, time, &mut Vec::new(), &[], &[])
+        let started = Instant::now();
+        let mut times = self.measure_layer_times.then(Vec::new);
+        let out =
+            self.evaluate_nested(stage, comp, time, &mut Vec::new(), &[], &[], times.as_mut())?;
+        self.last_eval_time = started.elapsed();
+        self.last_layer_times = times.map(|t| {
+            out.layers
+                .iter()
+                .zip(t)
+                .map(|(l, d)| (l.path.clone(), d))
+                .collect::<Vec<_>>()
+                .into()
+        });
+        Ok(out)
     }
 
     /// Like [Self::evaluate_comp], with the inputs actually read this frame.
@@ -3235,10 +3309,10 @@ impl Evaluator {
     ) -> Result<EvaluatedComp, EvalError> {
         let instance = around(comp, instance, outer);
         let Some(reads) = reads else {
-            return self.evaluate_layers(stage, comp, (time, frame), &instance);
+            return self.evaluate_layers(stage, comp, (time, frame), &instance, None);
         };
         self.frame_reads = Some(std::mem::take(reads));
-        let result = self.evaluate_layers(stage, comp, (time, frame), &instance);
+        let result = self.evaluate_layers(stage, comp, (time, frame), &instance, None);
         *reads = self.frame_reads.take().expect("trace installed");
         result
     }
@@ -3258,7 +3332,13 @@ impl Evaluator {
         time: Time,
         instance: &[(&PrimPath, Time)],
     ) -> Result<EvaluatedComp, EvalError> {
-        self.evaluate_layers(stage, comp, (time, time), &around(comp, instance, &[]))
+        self.evaluate_layers(
+            stage,
+            comp,
+            (time, time),
+            &around(comp, instance, &[]),
+            None,
+        )
     }
 
     fn evaluate_layers(
@@ -3267,6 +3347,7 @@ impl Evaluator {
         comp: &PrimPath,
         (time, frame): (Time, Time),
         instance: &[Around<'_>],
+        layer_times: Option<&mut Vec<Duration>>,
     ) -> Result<EvaluatedComp, EvalError> {
         let compiled = if instance.is_empty() {
             self.compiled(stage, comp)?
@@ -3274,7 +3355,12 @@ impl Evaluator {
             self.instance(stage, comp, instance)?
         };
         let begin = self.frame_reads.as_ref().map_or(0, |r| r.samples.len());
-        let out = self.evaluate_compiled(stage, &compiled, (time, frame), None);
+        let layer_times = layer_times.map(|t| {
+            t.clear();
+            t.resize(compiled.layers.len(), Duration::ZERO);
+            t.as_mut_slice()
+        });
+        let out = self.evaluate_compiled(stage, &compiled, (time, frame), None, layer_times);
         let traced = self.frame_reads.is_some() && !instance.is_empty();
         let given = if traced {
             self.given(stage, comp, instance)
@@ -3322,6 +3408,7 @@ impl Evaluator {
     /// `instance`: the pre-comp layers whose Essential Properties override
     /// the comp's values ([`Evaluator::evaluate_local`]); `outer`:
     /// [`EvaluatedComp::outer`].
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_nested(
         &mut self,
         stage: &Stage,
@@ -3330,9 +3417,16 @@ impl Evaluator {
         stack: &mut Vec<PrimPath>,
         instance: &[(&PrimPath, Time)],
         outer: &[OuterLayer],
+        mut layer_times: Option<&mut Vec<Duration>>,
     ) -> Result<EvaluatedComp, EvalError> {
         let instance = around(comp, instance, outer);
-        let mut out = self.evaluate_layers(stage, comp, (time, time), &instance)?;
+        let mut out = self.evaluate_layers(
+            stage,
+            comp,
+            (time, time),
+            &instance,
+            layer_times.as_deref_mut(),
+        )?;
         // (AE lets a comp publish a property of a comp further in.)
         let further = instance.iter().filter(|(layer, _, shown)| {
             let view = stage.prim(layer);
@@ -3352,7 +3446,14 @@ impl Evaluator {
         });
         let further: Vec<_> = further.collect();
         out.outer = outer.to_vec();
-        self.evaluate_precomps(stage, comp, &mut out, stack, &further);
+        self.evaluate_precomps(
+            stage,
+            comp,
+            &mut out,
+            stack,
+            &further,
+            layer_times.map(Vec::as_mut_slice),
+        );
         Ok(out)
     }
 
@@ -3379,12 +3480,20 @@ impl Evaluator {
             && !l.edited
             && !l.waiting
             && l.dirty.as_ref().is_some_and(Vec::is_empty)
+            && (!self.measure_layer_times || l.layer_times.is_some())
         {
             let out = l.out.clone();
+            self.last_eval_time = l.eval_time;
+            self.last_layer_times = l.layer_times.clone();
             self.last.extend(last);
             return Ok(out);
         }
+        let started = Instant::now();
         let compiled = self.compiled(stage, comp)?;
+        let prev_times = last.as_ref().and_then(|l| l.layer_times.clone());
+        let mut times = self
+            .measure_layer_times
+            .then(|| vec![Duration::ZERO; compiled.layers.len()]);
         // Expression errors are reported per evaluation: with any, every
         // layer is sampled again.
         let reuse = last
@@ -3408,6 +3517,11 @@ impl Evaluator {
                     Ok(out) => {
                         for l in out.layers {
                             if let Some(i) = place(&l) {
+                                if let (Some(times), Some(prev)) = (&mut times, &prev_times)
+                                    && let Some((_, d)) = prev.iter().find(|(p, _)| *p == l.path)
+                                {
+                                    times[i] = *d;
+                                }
                                 reuse[i] = Some(l);
                             }
                         }
@@ -3415,6 +3529,11 @@ impl Evaluator {
                     Err(out) => {
                         for l in &out.layers {
                             if let Some(i) = place(l) {
+                                if let (Some(times), Some(prev)) = (&mut times, &prev_times)
+                                    && let Some((_, d)) = prev.iter().find(|(p, _)| *p == l.path)
+                                {
+                                    times[i] = *d;
+                                }
                                 reuse[i] = Some(l.clone());
                             }
                         }
@@ -3422,15 +3541,34 @@ impl Evaluator {
                 }
                 reuse
             });
-        let mut out = self.evaluate_compiled(stage, &compiled, (time, time), reuse);
+        let mut out =
+            self.evaluate_compiled(stage, &compiled, (time, time), reuse, times.as_deref_mut());
         if crate::expr::limit::is_cancelled() {
             return Ok(Arc::new(out));
         }
-        self.evaluate_precomps(stage, comp, &mut out, &mut Vec::new(), &[]);
+        self.evaluate_precomps(
+            stage,
+            comp,
+            &mut out,
+            &mut Vec::new(),
+            &[],
+            times.as_deref_mut(),
+        );
+        let eval_time = started.elapsed();
+        let layer_times: Option<Arc<[(PrimPath, Duration)]>> = times.map(|t| {
+            out.layers
+                .iter()
+                .zip(t)
+                .map(|(l, d)| (l.path.clone(), d))
+                .collect::<Vec<_>>()
+                .into()
+        });
         let out = Arc::new(out);
         if crate::expr::limit::is_cancelled() {
             return Ok(out);
         }
+        self.last_eval_time = eval_time;
+        self.last_layer_times = layer_times.clone();
         if self.last.len() == KEPT_EVALUATIONS {
             self.last.remove(0);
         }
@@ -3441,6 +3579,8 @@ impl Evaluator {
             dirty: Some(Vec::new()),
             edited: false,
             waiting: self.samples.as_ref().is_some_and(|s| s.is_waiting()),
+            layer_times,
+            eval_time,
         });
         Ok(out)
     }
@@ -3452,11 +3592,12 @@ impl Evaluator {
         compiled: &Arc<CompiledComp>,
         (time, frame): (Time, Time),
         reuse: Option<Reuse>,
+        layer_times: Option<&mut [Duration]>,
     ) -> EvaluatedComp {
         if compiled.has_expressions {
-            self.evaluate_with_expressions(stage, compiled, (time, frame), reuse)
+            self.evaluate_with_expressions(stage, compiled, (time, frame), reuse, layer_times)
         } else {
-            compiled.evaluate(time, frame, 0, None, reuse)
+            compiled.evaluate(time, frame, 0, None, reuse, layer_times)
         }
     }
 
@@ -3471,18 +3612,33 @@ impl Evaluator {
         out: &mut EvaluatedComp,
         stack: &mut Vec<PrimPath>,
         outer: &[OuterLayer],
+        mut layer_times: Option<&mut [Duration]>,
     ) {
         stack.push(comp.clone());
-        for layer in &mut out.layers {
+        for (i, layer) in out.layers.iter_mut().enumerate() {
             let (path, layer_time) = (layer.path.clone(), layer.layer_time);
             if let LayerSource::Comp { comp, time, nested } = &mut layer.source
                 && !stack.contains(comp)
                 && stack.len() < MAX_NESTING
             {
+                let started = layer_times.is_some().then(Instant::now);
                 *nested = self
-                    .evaluate_nested(stage, comp, *time, stack, &[(&path, layer_time)], outer)
+                    .evaluate_nested(
+                        stage,
+                        comp,
+                        *time,
+                        stack,
+                        &[(&path, layer_time)],
+                        outer,
+                        None,
+                    )
                     .ok()
                     .map(Box::new);
+                if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                    && let Some(slot) = times.get_mut(i)
+                {
+                    *slot += started.elapsed();
+                }
                 layer.pace = match (layer.pace, nested.as_ref().map(|n| n.pace)) {
                     (_, Some(Pace::Playing)) => Pace::Playing,
                     (Pace::Still, None | Some(Pace::Still)) => Pace::Still,
@@ -3497,7 +3653,7 @@ impl Evaluator {
         } else if !out.layers.iter().all(|l| l.pace == Pace::Still) {
             out.pace = Pace::Unknown;
         }
-        self.evaluate_read_precomps(stage, out, stack, outer);
+        self.evaluate_read_precomps(stage, out, stack, outer, layer_times);
         stack.pop();
     }
 
@@ -3512,6 +3668,7 @@ impl Evaluator {
         out: &mut EvaluatedComp,
         stack: &mut Vec<PrimPath>,
         outer: &[OuterLayer],
+        mut layer_times: Option<&mut [Duration]>,
     ) {
         let mut wanted: Vec<(usize, PrimPath, PrimPath, Time, Time)> = Vec::new();
         for (i, layer) in out.layers.iter().enumerate() {
@@ -3557,7 +3714,13 @@ impl Evaluator {
         for (i, read, comp, time, read_time) in wanted {
             let (by, by_time) = (out.layers[i].path.clone(), out.layers[i].layer_time);
             let instance = [(&read, read_time), (&by, by_time)];
-            let nested = self.evaluate_nested(stage, &comp, time, stack, &instance, outer);
+            let started = layer_times.is_some().then(Instant::now);
+            let nested = self.evaluate_nested(stage, &comp, time, stack, &instance, outer, None);
+            if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
+                && let Some(slot) = times.get_mut(i)
+            {
+                *slot += started.elapsed();
+            }
             if let Ok(nested) = nested {
                 out.layers[i].read_precomps.push(ReadPrecomp {
                     layer: read,
@@ -3842,6 +4005,7 @@ impl Evaluator {
         compiled: &Arc<CompiledComp>,
         (time, frame): (Time, Time),
         reuse: Option<Reuse>,
+        layer_times: Option<&mut [Duration]>,
     ) -> EvaluatedComp {
         let (scope, id) = self.expression_scope(stage, compiled);
         let scope = if self.frame_reads.is_some() {
@@ -3850,7 +4014,7 @@ impl Evaluator {
             scope
         };
         let (mut out, result) = expr::with_scope(scope, || {
-            expr::with_js(|ctx| compiled.evaluate(time, frame, id, Some(ctx), reuse))
+            expr::with_js(|ctx| compiled.evaluate(time, frame, id, Some(ctx), reuse, layer_times))
         });
         if let Some(r) = result {
             if let Some(frame) = &mut self.frame_reads {
@@ -4086,6 +4250,8 @@ impl Evaluator {
         self.last.clear();
         self.instances.clear();
         self.project = None;
+        self.last_layer_times = None;
+        self.last_eval_time = Duration::ZERO;
         if let Some(s) = &self.samples {
             s.clear();
         }
@@ -4742,5 +4908,88 @@ mod sharing {
         };
         let event = set(&mut stage, "/c/layers/b", "transform:rotation", expression);
         assert!(!same(&compiled(&stage, Some(&event))));
+    }
+
+    #[test]
+    fn per_layer_eval_times_capture_expensive_js_expressions() {
+        let mut stage = Stage::new();
+        let author = AuthorId::new("user:test").unwrap();
+        let comp = PrimPath::new("/c").unwrap();
+        let slow_layer = PrimPath::new("/c/layers/slow").unwrap();
+        let fast_layer = PrimPath::new("/c/layers/fast").unwrap();
+        stage
+            .transact(&author, "setup", |tx| {
+                for (path, kind) in [
+                    ("/c", PrimType::COMP),
+                    ("/c/layers", PrimType::FOLDER),
+                    ("/c/layers/slow", PrimType::LAYER),
+                    ("/c/layers/fast", PrimType::LAYER),
+                ] {
+                    tx.apply(Op::CreatePrim {
+                        path: PrimPath::new(path)?,
+                        specifier: Default::default(),
+                        prim_type: Some(kind),
+                        index: None,
+                    })?;
+                }
+                for layer in [&slow_layer, &fast_layer] {
+                    tx.apply(Op::SetAttr {
+                        path: layer.clone(),
+                        attr: "transform:rotation".into(),
+                        spec: Some(AttrSpec::with_value(Value::Float(0.0))),
+                    })?;
+                }
+                tx.apply(Op::SetAttr {
+                    path: slow_layer.clone(),
+                    attr: "transform:rotation".into(),
+                    spec: Some(AttrSpec {
+                        expression: Some(bae_model::Expression::new(
+                            "let k = 0; for (let i = 0; i < 200000; i++) { k = (k + i) % 7; } k + time;",
+                        )),
+                        ..AttrSpec::with_value(Value::Float(0.0))
+                    }),
+                })?;
+                Ok::<_, bae_model::ModelError>(())
+            })
+            .unwrap();
+
+        let mut eval = Evaluator::new();
+        eval.set_measure_layer_times(true);
+        let a = eval
+            .evaluate_comp_shared(&stage, &comp, Time::from_seconds(1.0))
+            .unwrap();
+        let slow_time = eval
+            .last_layer_times()
+            .iter()
+            .find(|(p, _)| *p == slow_layer)
+            .map(|(_, d)| *d)
+            .expect("slow layer timed");
+        let fast_time = eval
+            .last_layer_times()
+            .iter()
+            .find(|(p, _)| *p == fast_layer)
+            .map(|(_, d)| *d)
+            .expect("fast layer timed");
+        assert!(
+            slow_time > fast_time * 5 && slow_time > Duration::from_micros(200),
+            "slow={slow_time:?}, fast={fast_time:?}"
+        );
+        assert!(
+            eval.last_eval_time() >= slow_time,
+            "total={:?}, slow={slow_time:?}",
+            eval.last_eval_time()
+        );
+        // Cached re-evaluation preserves recorded timings and equality.
+        let b = eval
+            .evaluate_comp_shared(&stage, &comp, Time::from_seconds(1.0))
+            .unwrap();
+        assert_eq!(*a, *b);
+        assert_eq!(
+            eval.last_layer_times()
+                .iter()
+                .find(|(p, _)| *p == slow_layer)
+                .map(|(_, d)| *d),
+            Some(slow_time)
+        );
     }
 }

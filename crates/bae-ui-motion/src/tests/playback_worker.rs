@@ -548,6 +548,7 @@ fn live_preview_prepares_ahead_of_the_first_drag() {
             keep_shown: false,
             plays: false,
             measure: false,
+            eval_time: Duration::ZERO,
             samples: None,
             render: true,
             histogram: None,

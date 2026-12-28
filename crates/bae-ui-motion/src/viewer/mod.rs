@@ -1557,7 +1557,11 @@ impl Panel for CompositionViewer {
             || session.lock().scrub.is_some()
             || session.lock().cti_scrubbing;
         if let Some(g) = self.gpu.as_ref() {
-            self.adaptive.observe(&info.path, g.take_cost());
+            let cost = g.take_cost();
+            if let Some(c) = cost {
+                session.lock().frame_render_time = Some(c.total());
+            }
+            self.adaptive.observe(&info.path, cost);
         }
         // Adaptive Resolution: the finest factor that keeps up while the
         // pointer moves; the viewer's own once it rests.
@@ -1974,46 +1978,66 @@ impl Panel for CompositionViewer {
         // The evaluation of the last frame when nothing changed since, and
         // after an edit only the layers it touched evaluated again; shared
         // with the live renderer, copied only when drags change it here.
-        let mut comp = if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>()
-        {
-            match async_eval.evaluate_comp(
-                cx.stage,
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let measure = session
+            .lock()
+            .timing_column_frame
+            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
+        let (mut comp, eval_time, eval_layer_times) =
+            if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                match async_eval.evaluate_comp(
+                    cx.stage,
+                    &info.path,
+                    time,
+                    active_overrides,
+                    samples.clone(),
+                    Some(ui.ctx()),
+                ) {
+                    Some(c) => {
+                        let (et, lt) = async_eval
+                            .comp_eval_timings(&info.path)
+                            .unwrap_or((std::time::Duration::ZERO, None));
+                        (c, et, lt)
+                    }
+                    None => {
+                        bar::bottom_bar(ui, cx, bar, self, &info, time, mag, &session, None);
+                        return;
+                    }
+                }
+            } else {
+                let eval = self.eval.get(cx.stage);
+                eval.set_measure_layer_times(measure);
+                eval.set_overrides(active_overrides);
+                if let Some(samples) = &samples
+                    && !eval
+                        .image_samples()
+                        .is_some_and(|s| std::sync::Arc::ptr_eq(s, samples))
+                {
+                    eval.set_image_samples(Some(samples.clone()));
+                }
+                match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
+                    Ok(c) => (c, eval.last_eval_time(), eval.last_layer_times_shared()),
+                    Err(e) => {
+                        ui.painter().text(
+                            area.center(),
+                            Align2::CENTER_CENTER,
+                            e.to_string(),
+                            theme::body(),
+                            color::TEXT_DIM,
+                        );
+                        return;
+                    }
+                }
+            };
+        if let Some(g) = self.gpu.as_mut() {
+            g.sync_timings(
+                cx.resources,
                 &info.path,
-                time,
-                active_overrides,
-                samples.clone(),
-                Some(ui.ctx()),
-            ) {
-                Some(c) => c,
-                None => {
-                    bar::bottom_bar(ui, cx, bar, self, &info, time, mag, &session, None);
-                    return;
-                }
-            }
-        } else {
-            let eval = self.eval.get(cx.stage);
-            eval.set_overrides(active_overrides);
-            if let Some(samples) = &samples
-                && !eval
-                    .image_samples()
-                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, samples))
-            {
-                eval.set_image_samples(Some(samples.clone()));
-            }
-            match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
-                Ok(c) => c,
-                Err(e) => {
-                    ui.painter().text(
-                        area.center(),
-                        Align2::CENTER_CENTER,
-                        e.to_string(),
-                        theme::body(),
-                        color::TEXT_DIM,
-                    );
-                    return;
-                }
-            }
-        };
+                eval_time,
+                eval_layer_times.as_deref(),
+                measure,
+            );
+        }
         // Expression errors at this time: the banner and the timeline's icons.
         {
             let mut s = session.lock();
@@ -2131,15 +2155,11 @@ impl Panel for CompositionViewer {
             options.display_color_management,
             options.simulate_output,
         );
-        let frame_nr = ui.ctx().cumulative_frame_nr();
-        let measure = session
-            .lock()
-            .timing_column_frame
-            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
         // Live edits, other 3D views than the active camera, the Render Time
-        // column (it times this render), Show Channel / Exposure and a region
-        // of interest render here; otherwise the frame comes from the
-        // background renderer and its cache. Wireframe draws no picture.
+        // column while paused (triggers an immediate timed render even for
+        // frames already in RAM cache), Show Channel / Exposure and a region
+        // of interest render here; playback stays on the background renderer
+        // and reports per-layer timings from there. Wireframe draws no picture.
         let (histogram_wanted, histogram_stamp) = {
             let s = session.lock();
             (
@@ -2153,7 +2173,7 @@ impl Panel for CompositionViewer {
         let histogram_now = histogram_wanted.map(|effect| (effect, comp.time, cx.stage.revision()));
         let direct = editing
             || view_camera.is_some()
-            || measure
+            || (measure && playback.is_none())
             || self.display.render() != bae_render::Display::default()
             || self.display.roi().is_some();
         // Frames that stopped following one another (playback through this

@@ -424,8 +424,12 @@ pub struct Renderer {
     sample_jobs: crate::sample::SampleJobs,
     /// Timestamp queries for per-layer GPU times (created when needed).
     gpu_timer: Option<crate::gpu_timer::GpuTimer>,
+    /// Optional callback invoked when GPU per-layer timings finish reading back.
+    layer_times_cb: Option<crate::gpu_timer::LayerTimesCallback>,
     /// The newest per-layer GPU times read back.
     gpu_times: Vec<(PrimPath, Duration)>,
+    /// Newest unread `(comp, cpu + gpu)` per-layer times from [`Self::gpu_timer`].
+    pending_layer_times: Option<(PrimPath, Vec<(PrimPath, Duration)>)>,
     /// Worker renderers: frames go to the GPU a little at a time so the UI's
     /// frames are never queued behind a heavy one ([`Renderer::yield_to_ui`]).
     paced: bool,
@@ -664,7 +668,9 @@ impl Renderer {
             layer_times: false,
             sample_jobs: Default::default(),
             gpu_timer: None,
+            layer_times_cb: None,
             gpu_times: Vec::new(),
+            pending_layer_times: None,
             paced: false,
             submitter: Default::default(),
             gpu,
@@ -723,12 +729,51 @@ impl Renderer {
     pub fn set_layer_times(&mut self, on: bool) {
         self.layer_times = on;
         if on && self.gpu_timer.is_none() {
-            self.gpu_timer = crate::gpu_timer::GpuTimer::new(self.gpu.device());
+            let mut timer = crate::gpu_timer::GpuTimer::new(self.gpu.device());
+            if let Some(t) = &mut timer {
+                t.set_callback(self.layer_times_cb.clone());
+            }
+            self.gpu_timer = timer;
         }
         if !on {
             self.gpu_timer = None;
             self.gpu_times.clear();
+            self.pending_layer_times = None;
         }
+    }
+
+    /// Registers a callback invoked whenever per-layer GPU timestamps finish
+    /// reading back, passing the comp path and combined CPU + GPU render times.
+    pub fn set_layer_times_callback(
+        &mut self,
+        callback: Option<crate::gpu_timer::LayerTimesCallback>,
+    ) {
+        self.layer_times_cb = callback.clone();
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.set_callback(callback);
+        }
+    }
+
+    fn harvest_gpu_times(&mut self) {
+        if let Some(timer) = &mut self.gpu_timer
+            && let Some(sample) = timer.poll_latest(self.gpu.device())
+        {
+            self.gpu_times = sample.gpu;
+            self.pending_layer_times = Some((sample.comp, sample.total));
+        }
+    }
+
+    /// Polls pending GPU timestamp readbacks without blocking and returns the
+    /// newest completed `(comp, combined_cpu_plus_gpu_layer_times)` if any
+    /// arrived since the last call.
+    pub fn poll_layer_times(&mut self) -> Option<(PrimPath, Vec<(PrimPath, Duration)>)> {
+        self.harvest_gpu_times();
+        self.pending_layer_times.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_times_for_test(&self) -> &[(PrimPath, Duration)] {
+        &self.gpu_times
     }
 
     /// The shared GPU context.
@@ -1574,6 +1619,7 @@ impl Renderer {
             &mut self.shadow_maps,
             &mut self.submitter,
             crate::exec::Timing {
+                comp: Some(&comp.path),
                 cpu: self.layer_times,
                 gpu: self.gpu_timer.as_mut(),
                 paced: self.paced,
@@ -1593,12 +1639,7 @@ impl Renderer {
             crate::probe::finish(read, effect.clone(), comp.time, &self.histogram);
             *taken = Some(input.unwrap_or(0));
         }
-        if let Some(timer) = &mut self.gpu_timer {
-            let period = self.gpu.queue().get_timestamp_period();
-            if let Some(times) = timer.collect(self.gpu.device(), period) {
-                self.gpu_times = times;
-            }
-        }
+        self.harvest_gpu_times();
         if let (Some(before), Some(keys)) = (&mut self.drawn_before, &images) {
             before.clear();
             before.extend(keys.iter().flatten());
@@ -1655,7 +1696,7 @@ impl Renderer {
                 effect_shortages,
                 footage_failures,
                 incomplete,
-                layer_times: layer_times(&graph, &executed.node_times),
+                layer_times: executed.layer_times,
                 layer_gpu_times: self.gpu_times.clone(),
                 content_key: root.filter(|_| !incomplete),
             },
@@ -1832,6 +1873,7 @@ impl Renderer {
                 &mut self.shadow_maps,
                 &mut self.submitter,
                 crate::exec::Timing {
+                    comp: None,
                     cpu: false,
                     gpu: None,
                     paced: false,
@@ -2072,17 +2114,4 @@ impl Renderer {
             None,
         );
     }
-}
-
-/// Node times added up per top-level layer, in drawing order.
-fn layer_times(graph: &RenderGraph, times: &[Duration]) -> Vec<(PrimPath, Duration)> {
-    let mut out: Vec<(PrimPath, Duration)> = Vec::new();
-    for (owner, time) in graph.owners.iter().zip(times) {
-        let Some(layer) = owner else { continue };
-        match out.iter_mut().find(|(l, _)| l == layer) {
-            Some((_, total)) => *total += *time,
-            None => out.push((layer.clone(), *time)),
-        }
-    }
-    out
 }

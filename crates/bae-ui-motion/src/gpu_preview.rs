@@ -6,6 +6,7 @@
 //! The comp is converted from the viewer's own `EvaluatedComp` (with live drag
 //! overrides applied), so dragging previews through the real compositor too.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::common::StageChanges;
@@ -636,6 +637,13 @@ pub(crate) struct GpuPreview {
     waiting: bool,
     /// The render times of the frames rendered here.
     cost: crate::frame_cost::FrameCost,
+    /// Most recent composition evaluation time from `AsyncEval` / `Evaluator`.
+    last_eval_time: std::time::Duration,
+    /// Most recent per-layer evaluation times (expressions, curves, pre-comps) by comp.
+    eval_layer_times: HashMap<bae_model::PrimPath, Vec<(bae_model::PrimPath, std::time::Duration)>>,
+    /// Most recent per-layer render times (CPU + GPU) by comp.
+    render_layer_times:
+        HashMap<bae_model::PrimPath, Vec<(bae_model::PrimPath, std::time::Duration)>>,
     /// When the viewer renderer last drew a frame, and whether it keeps the
     /// frame's working textures for the next one
     /// ([`bae_render::Renderer::set_continuous_preview`]): frames drawn one after
@@ -750,6 +758,9 @@ impl GpuPreview {
             samples,
             waiting: false,
             cost: Default::default(),
+            last_eval_time: std::time::Duration::ZERO,
+            eval_layer_times: HashMap::new(),
+            render_layer_times: HashMap::new(),
             last_render: None,
             continuous: false,
             repaint: None,
@@ -1098,7 +1109,8 @@ impl GpuPreview {
         let key = (self.engine.renderer.content_hash(&rc), rc.time, resolution);
         let view = (self.display, self.roi);
         let sent = self.live_sent.take();
-        if self.last != Some(key) || self.last_view != Some(view) {
+        let need_measure = measure_layer_times && !self.render_layer_times.contains_key(&rc.path);
+        if self.last != Some(key) || self.last_view != Some(view) || need_measure {
             if self.last_view != Some(view) {
                 self.shown = None;
                 self.last_view = Some(view);
@@ -1139,19 +1151,25 @@ impl GpuPreview {
             if self.holds_up(began.elapsed()) {
                 self.heavy = Some(comp.get().path.clone());
             }
-            if let Some(elapsed) = self.engine.render_time.take() {
-                self.cost.record_when_done(&self.gpu, resolution, started);
-                if let Some(session) = resources.get::<crate::session::SharedSession>() {
-                    session.lock().frame_render_time = Some(elapsed);
-                }
+            if self.engine.render_time.take().is_some() {
+                self.cost.record_when_done_with_eval(
+                    &self.gpu,
+                    resolution,
+                    started,
+                    self.last_eval_time,
+                );
             }
             if let Some((comp, times)) = self.engine.layer_times.take()
                 && measure_layer_times
-                && let Some(session) = resources.get::<crate::session::SharedSession>()
             {
-                let mut s = session.lock();
-                s.layer_times.retain(|layer, _| !comp.is_prefix_of(layer));
-                s.layer_times.extend(times);
+                let times = self
+                    .engine
+                    .renderer
+                    .poll_layer_times()
+                    .filter(|(c, _)| *c == comp)
+                    .map_or(times, |(_, t)| t);
+                self.render_layer_times.insert(comp.clone(), times);
+                self.publish_layer_times(resources, &comp);
             }
             // Like AE, an incomplete frame (an effect pipeline or the text
             // renderer still warming up) is never shown: the last complete
@@ -1327,6 +1345,7 @@ impl GpuPreview {
             keep_shown: true,
             plays: false,
             measure: false,
+            eval_time: std::time::Duration::ZERO,
             samples: Some(self.samples.clone()),
             render: true,
             histogram: Some(of.clone()),
@@ -1627,6 +1646,73 @@ impl GpuPreview {
         .max_by_key(|c| c.at)
     }
 
+    /// Synchronizes per-layer evaluation times and harvests any asynchronously
+    /// completed GPU timestamp readbacks into [`Session::layer_times`].
+    pub(crate) fn sync_timings(
+        &mut self,
+        resources: &Resources,
+        comp: &bae_model::PrimPath,
+        eval_time: std::time::Duration,
+        eval_layer_times: Option<&[(bae_model::PrimPath, std::time::Duration)]>,
+        measure: bool,
+    ) {
+        self.last_eval_time = eval_time;
+        self.playback.set_measure_layer_times(measure);
+        let mut changed = false;
+        if let Some(layers) = eval_layer_times
+            && self.eval_layer_times.get(comp).map(Vec::as_slice) != Some(layers)
+        {
+            self.eval_layer_times.insert(comp.clone(), layers.to_vec());
+            changed = true;
+        }
+        if let Some((timed_comp, times)) = self.engine.renderer.poll_layer_times() {
+            self.render_layer_times.insert(timed_comp.clone(), times);
+            if measure {
+                self.publish_layer_times(resources, &timed_comp);
+                if timed_comp == *comp {
+                    changed = false;
+                }
+            }
+        }
+        if let Some((timed_comp, times)) = self.playback.take_layer_times() {
+            if measure && let Some(session) = resources.get::<crate::session::SharedSession>() {
+                let mut s = session.lock();
+                s.layer_times
+                    .retain(|layer, _| !timed_comp.is_prefix_of(layer));
+                s.layer_times.extend(times);
+            }
+            if timed_comp == *comp {
+                changed = false;
+            }
+        }
+        if measure && changed {
+            self.publish_layer_times(resources, comp);
+        }
+    }
+
+    fn publish_layer_times(&self, resources: &Resources, comp: &bae_model::PrimPath) {
+        let Some(session) = resources.get::<crate::session::SharedSession>() else {
+            return;
+        };
+        let eval = self
+            .eval_layer_times
+            .get(comp)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let render = self
+            .render_layer_times
+            .get(comp)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let merged = merge_eval_and_render(eval, render);
+        if merged.is_empty() {
+            return;
+        }
+        let mut s = session.lock();
+        s.layer_times.retain(|layer, _| !comp.is_prefix_of(layer));
+        s.layer_times.extend(merged);
+    }
+
     /// Once the background renderer has restored the project, the live
     /// renderer restores it too (on its thread) and follows later edits,
     /// and renders a frame of each comp unseen: the first drag renders at
@@ -1666,6 +1752,7 @@ impl GpuPreview {
             keep_shown: false,
             plays: false,
             measure: false,
+            eval_time: std::time::Duration::ZERO,
             samples: None,
             render,
             histogram: None,
@@ -1817,6 +1904,7 @@ impl GpuPreview {
                     keep_shown: self.keep_shown,
                     plays: self.plays,
                     measure: false,
+                    eval_time: std::time::Duration::ZERO,
                     samples: Some(self.samples.clone()),
                     render: false,
                     histogram: None,
@@ -1838,6 +1926,7 @@ impl GpuPreview {
                 keep_shown: self.keep_shown,
                 plays: self.plays,
                 measure: measure_layer_times,
+                eval_time: self.last_eval_time,
                 samples: Some(self.samples.clone()),
                 render: true,
                 histogram: None,
@@ -1899,13 +1988,9 @@ impl GpuPreview {
                     }
                 }
             }
-            if measure_layer_times
-                && let Some((comp, times)) = frame.layer_times
-                && let Some(session) = resources.get::<crate::session::SharedSession>()
-            {
-                let mut s = session.lock();
-                s.layer_times.retain(|layer, _| !comp.is_prefix_of(layer));
-                s.layer_times.extend(times);
+            if measure_layer_times && let Some((comp, times)) = frame.layer_times {
+                self.render_layer_times.insert(comp.clone(), times);
+                self.publish_layer_times(resources, &comp);
             }
         }
         self.earlier()
@@ -2496,4 +2581,62 @@ mod frames_tests {
         );
         assert_eq!(told, own);
     }
+
+    #[test]
+    fn merge_eval_and_render_combines_expression_and_gpu_times() {
+        let a = bae_model::PrimPath::new("/comp/layers/a").unwrap();
+        let b = bae_model::PrimPath::new("/comp/layers/b").unwrap();
+        let null_heavy = bae_model::PrimPath::new("/comp/layers/null_heavy").unwrap();
+        let hidden_idle = bae_model::PrimPath::new("/comp/layers/hidden_idle").unwrap();
+        let eval = vec![
+            (a.clone(), std::time::Duration::from_millis(20)),
+            (b.clone(), std::time::Duration::from_micros(2)),
+            (null_heavy.clone(), std::time::Duration::from_millis(5)),
+            (hidden_idle.clone(), std::time::Duration::from_micros(1)),
+        ];
+        let render = vec![
+            (a.clone(), std::time::Duration::from_millis(3)),
+            (b.clone(), std::time::Duration::from_millis(7)),
+        ];
+        let merged = merge_eval_and_render(&eval, &render);
+        assert_eq!(
+            merged.iter().find(|(p, _)| *p == a).map(|(_, d)| *d),
+            Some(std::time::Duration::from_millis(23))
+        );
+        assert_eq!(
+            merged.iter().find(|(p, _)| *p == b).map(|(_, d)| *d),
+            Some(std::time::Duration::from_micros(7002))
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(p, _)| *p == null_heavy)
+                .map(|(_, d)| *d),
+            Some(std::time::Duration::from_millis(5))
+        );
+        assert!(
+            !merged.iter().any(|(p, _)| *p == hidden_idle),
+            "sub-10us non-rendered layer should stay omitted"
+        );
+    }
+}
+
+/// Combines per-layer animation/expression evaluation times with per-layer
+/// CPU + GPU render times. Non-rendered layers (e.g. Null/Camera layers with
+/// expressions) are included when their evaluation took at least 10 µs (0.01 ms)
+/// or when no render entries exist.
+pub(super) fn merge_eval_and_render(
+    eval: &[(bae_model::PrimPath, std::time::Duration)],
+    render: &[(bae_model::PrimPath, std::time::Duration)],
+) -> Vec<(bae_model::PrimPath, std::time::Duration)> {
+    const MIN_NON_RENDERED_EVAL: std::time::Duration = std::time::Duration::from_micros(10);
+    let mut out = render.to_vec();
+    for (layer, eval_time) in eval {
+        if let Some((_, total)) = out.iter_mut().find(|(p, _)| p == layer) {
+            *total += *eval_time;
+        } else if render.is_empty() || *eval_time >= MIN_NON_RENDERED_EVAL {
+            out.push((layer.clone(), *eval_time));
+        }
+    }
+    out
 }

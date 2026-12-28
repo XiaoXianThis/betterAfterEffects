@@ -47,6 +47,8 @@ pub(crate) struct LiveJob {
     /// The time plays on: the footage after it is decoded ahead.
     pub plays: bool,
     pub measure: bool,
+    /// Expression / animation evaluation duration for this frame.
+    pub eval_time: Duration,
     /// The viewer's `sampleImage` cache: requests waiting in it are read back
     /// here (this thread may wait for the GPU), and other frames this job
     /// evaluates sample through it too.
@@ -418,28 +420,46 @@ fn worker(gpu: Arc<GpuContext>, shared: Arc<Shared>) {
             }
             continue;
         }
-        let frame = LiveFrame {
-            time: job.comp.time,
-            asked,
-            newest: false,
-            rect: out.rect(),
-            view: out.view().clone(),
-            size: out.size(),
-            source,
-            layer_times: engine.layer_times.take(),
-            render_time: engine.render_time.take(),
-            channels: engine.channels.clone(),
-            work: took.elapsed().saturating_sub(prepared),
-        };
+        let target_rect = out.rect();
+        let target_view = out.view().clone();
+        let target_size = out.size();
         targets.push(out);
         // The next request starts once the GPU finished this frame: a slow
         // comp shows fewer values, it does not fall behind the pointer.
         if engine.renderer.wait_idle().is_err() {
             continue;
         }
-        if frame.source.is_some() {
-            shared.cost.record(job.resolution, started.elapsed());
+        let render_took = started.elapsed();
+        let layer_times = if job.measure {
+            engine
+                .renderer
+                .poll_layer_times()
+                .or_else(|| engine.layer_times.take())
+        } else {
+            engine.layer_times.take()
+        };
+        let render_time = engine
+            .render_time
+            .take()
+            .map(|_| job.eval_time + render_took);
+        if source.is_some() {
+            shared
+                .cost
+                .record_with_eval(job.resolution, render_took, job.eval_time);
         }
+        let frame = LiveFrame {
+            time: job.comp.time,
+            asked,
+            newest: false,
+            rect: target_rect,
+            view: target_view,
+            size: target_size,
+            source,
+            layer_times,
+            render_time,
+            channels: engine.channels.clone(),
+            work: took.elapsed().saturating_sub(prepared),
+        };
         let mut state = shared.state.lock().unwrap();
         if state.forgotten != forgotten {
             continue;

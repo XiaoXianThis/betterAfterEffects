@@ -83,6 +83,7 @@ mod tests {
         Some(Cost {
             scale,
             took: Duration::from_millis(ms),
+            eval: Duration::ZERO,
             at: Instant::now(),
         })
     }

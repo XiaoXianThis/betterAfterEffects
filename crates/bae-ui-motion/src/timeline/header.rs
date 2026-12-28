@@ -16,6 +16,26 @@ fn render_time_color(a: theme::Appearance) -> egui::Color32 {
         theme::Appearance::Darkest | theme::Appearance::Dark => RENDER_TIME,
     }
 }
+
+/// Formats the Timeline footer's Frame Render Time without truncating sub-ms
+/// durations to `0 ms`.
+fn format_frame_render_time(render_time: Option<std::time::Duration>) -> String {
+    let unit = tr("ms");
+    let Some(d) = render_time else {
+        return format!("0 {unit}");
+    };
+    if d.is_zero() {
+        return format!("0 {unit}");
+    }
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 0.05 {
+        format!("< 0.1 {unit}")
+    } else if ms < 100.0 {
+        format!("{ms:.1} {unit}")
+    } else {
+        format!("{ms:.0} {unit}")
+    }
+}
 /// The ruler's ticks.
 const TICK: egui::Color32 = egui::Color32::from_rgb(0x5f, 0x5f, 0x5f);
 
@@ -880,11 +900,11 @@ impl TimelinePanel {
             theme::body(),
             color::TEXT,
         );
-        let ms = render_time.map_or(0, |d| d.as_millis());
+        let value_text = format_frame_render_time(render_time);
         let r = p.text(
             pos2(r.right() + 9.0, mid),
             Align2::LEFT_CENTER,
-            format!("{ms}{}", tr("ms")),
+            value_text,
             theme::body(),
             // A light skin needs the dark green as much as the Light theme.
             render_time_color(if theme::is_light() {
@@ -1017,5 +1037,31 @@ mod render_time_tests {
                 "{appearance:?}: {value:?} on {ground:?} is only {ratio:.2}:1"
             );
         }
+    }
+
+    #[test]
+    fn frame_render_time_formatting_preserves_sub_ms_precision() {
+        let unit = tr("ms");
+        assert_eq!(format_frame_render_time(None), format!("0 {unit}"));
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::ZERO)),
+            format!("0 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(20))),
+            format!("< 0.1 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(640))),
+            format!("0.6 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(14_340))),
+            format!("14.3 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(142_800))),
+            format!("143 {unit}")
+        );
     }
 }

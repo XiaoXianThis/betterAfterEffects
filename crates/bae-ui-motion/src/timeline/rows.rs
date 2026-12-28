@@ -5,6 +5,21 @@ use super::*;
 use bae_anim::FrameBlending;
 use switches::SwitchValue;
 
+/// Formats a per-layer Render Time cell without rounding non-zero sub-10µs
+/// durations to a misleading `0.00 ms`.
+fn format_layer_render_time(d: std::time::Duration) -> String {
+    let unit = tr("ms");
+    if d.is_zero() {
+        return format!("0.00 {unit}");
+    }
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 0.01 {
+        format!("< 0.01 {unit}")
+    } else {
+        format!("{ms:.2} {unit}")
+    }
+}
+
 /// AE's name of a layer switch, for screen readers.
 pub(super) fn switch_name(icon: Icon) -> &'static str {
     match icon {
@@ -645,10 +660,7 @@ impl TimelinePanel {
                 }
                 if cols.on_screen(Column::RenderTime) {
                     let elapsed = session.lock().layer_times.get(layer).copied();
-                    let text = elapsed.map_or_else(
-                        || "—".into(),
-                        |d| format!("{:.2} {}", d.as_secs_f64() * 1000.0, tr("ms")),
-                    );
+                    let text = elapsed.map_or_else(|| "—".into(), format_layer_render_time);
                     widgets::clipped_text(
                         ui.painter(),
                         pos2(l + cols.x(Column::RenderTime) + 3.0, cy),
@@ -2194,4 +2206,26 @@ fn group_range(stage: &Stage, layer: &PrimPath, anchor: &str, id: &str) -> Optio
             .map(|p| format!("{layer}#{p}"))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod layer_render_time_tests {
+    use super::*;
+
+    #[test]
+    fn layer_render_time_formatting_distinguishes_nonzero_sub_10us() {
+        let unit = tr("ms");
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::ZERO),
+            format!("0.00 {unit}")
+        );
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::from_micros(4)),
+            format!("< 0.01 {unit}")
+        );
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::from_micros(1250)),
+            format!("1.25 {unit}")
+        );
+    }
 }

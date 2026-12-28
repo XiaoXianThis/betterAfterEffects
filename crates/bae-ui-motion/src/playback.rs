@@ -18,9 +18,12 @@ use bae_gpu::{
 use bae_model::{FrameRate, PrimPath, Stage, Time, TimeRange};
 use bae_render::cache::{FrameCache, FrameKey};
 use bae_render::{AnimEvaluator, IRect, OutputTarget, RenderPurpose};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+type LayerTimesList = Vec<(PrimPath, Duration)>;
+type CompLayerTimes = (PrimPath, LayerTimesList);
 
 pub(crate) mod idle;
 mod lanes;
@@ -1155,6 +1158,11 @@ struct Shared {
     test_memory: Mutex<Option<SimulatedMemory>>,
     /// Each rendered frame's render time, GPU included.
     cost: crate::frame_cost::FrameCost,
+    /// Whether the Timeline's Render Time column is currently visible.
+    measure_layer_times: std::sync::atomic::AtomicBool,
+    /// Newest per-layer render times `(comp, eval + cpu + gpu)` measured on
+    /// the playback render thread.
+    layer_times: Mutex<Option<CompLayerTimes>>,
 }
 
 pub(super) struct PlaybackPreview {
@@ -1175,6 +1183,19 @@ impl PlaybackPreview {
     /// The render times of its frames.
     pub(super) fn cost(&self) -> &crate::frame_cost::FrameCost {
         &self.shared.cost
+    }
+
+    /// Enables or disables per-layer Render Time measurement on playback frames.
+    pub(super) fn set_measure_layer_times(&self, on: bool) {
+        self.shared
+            .measure_layer_times
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Takes the newest per-layer render times `(comp, eval + cpu + gpu)`
+    /// produced by the playback worker since the last call.
+    pub(super) fn take_layer_times(&self) -> Option<CompLayerTimes> {
+        self.shared.layer_times.lock().unwrap().take()
     }
 
     pub(super) fn new(gpu: Arc<GpuContext>, registry: Arc<ViewportTextureRegistry>) -> Self {
@@ -2076,6 +2097,8 @@ struct Job {
     stride: i64,
     errors: Vec<AttrError>,
     reads: FrameReads,
+    eval_time: Duration,
+    eval_layer_times: Vec<(PrimPath, Duration)>,
 }
 
 /// Shows the frames that are in RAM: on a thread of its own, or they wait
@@ -2232,6 +2255,23 @@ fn render_worker(
     engine.renderer.yield_to_ui(true);
     // Frames follow one another while jobs are queued (see the idle branch).
     engine.renderer.set_continuous_preview(true);
+    let eval_layers_by_comp: Arc<Mutex<HashMap<PrimPath, LayerTimesList>>> = Arc::default();
+    {
+        let shared = shared.clone();
+        let eval_layers_by_comp = eval_layers_by_comp.clone();
+        engine
+            .renderer
+            .set_layer_times_callback(Some(Arc::new(move |comp, render_times| {
+                let eval_times = eval_layers_by_comp
+                    .lock()
+                    .unwrap()
+                    .get(comp)
+                    .cloned()
+                    .unwrap_or_default();
+                let merged = crate::gpu_preview::merge_eval_and_render(&eval_times, render_times);
+                *shared.layer_times.lock().unwrap() = Some((comp.clone(), merged));
+            })));
+    }
     let mut synced = None;
     // The project version the engine's evaluator caches hold.
     let mut evaluated: Option<u64> = None;
@@ -2471,6 +2511,16 @@ fn render_worker(
             let (shared, epoch) = (shared.clone(), job.epoch);
             Arc::new(move || shared.state.lock().unwrap().epoch == epoch)
         };
+        let measure = shared
+            .measure_layer_times
+            .load(std::sync::atomic::Ordering::Relaxed);
+        engine.renderer.set_layer_times(measure);
+        if measure {
+            eval_layers_by_comp
+                .lock()
+                .unwrap()
+                .insert(job.scene.key.path.clone(), job.eval_layer_times.clone());
+        }
         let render = || {
             let spare = spares.lock().unwrap().take();
             let schedule = shared.state.lock().unwrap().sequence_playback(job.time);
@@ -2573,6 +2623,16 @@ fn render_worker(
                         .rendered
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if measure && let Some((comp, cpu_times)) = engine.layer_times.take() {
+                    let merged = crate::gpu_preview::merge_eval_and_render(
+                        &job.eval_layer_times,
+                        &cpu_times,
+                    );
+                    let mut guard = shared.layer_times.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some((comp, merged));
+                    }
+                }
                 tracing::debug!(
                     target: "bae_ui_motion::viewer",
                     "rendered {:.3} s in {:.1} ms (epoch {epoch}, now {})",
@@ -2597,6 +2657,7 @@ fn render_worker(
                     .filter(|_| !temporal && same.is_none() && slot.channels.is_none());
                 let cost = Arc::new(std::sync::OnceLock::new());
                 let (report, resolution) = (shared.cost.clone(), scene.key.resolution);
+                let eval_time = job.eval_time;
                 let timed = clock.is_some() || same.is_some();
                 if let Some(clock) = clock {
                     let (cost, report) = (cost.clone(), report.clone());
@@ -2604,7 +2665,8 @@ fn render_worker(
                     clock.stop(&gpu, move |gpu_time| {
                         let took = cpu + gpu_time;
                         let _ = cost.set(took);
-                        report.record(resolution, took);
+                        report.record_with_eval(resolution, took, eval_time);
+                        bae_gpu::warm_up::request_redraw();
                     });
                 }
                 {
@@ -2671,7 +2733,8 @@ fn render_worker(
                         drop(last);
                         if !timed {
                             let _ = cost.set(took);
-                            report.record(resolution, took);
+                            report.record_with_eval(resolution, took, eval_time);
+                            bae_gpu::warm_up::request_redraw();
                         }
                         if let Some(publish_frame) = on_complete {
                             publish_frame();
