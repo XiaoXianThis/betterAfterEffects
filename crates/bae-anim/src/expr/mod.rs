@@ -4299,4 +4299,41 @@ mod tests {
         let e = wrapper_source("1 +").unwrap_err();
         assert!(e.contains("SyntaxError"), "{e}");
     }
+
+    /// Regression test for the QuickJS-ng `js_array_find` double-free when an
+    /// interrupt fires between iterations (`rquickjs-sys < 0.15.0`).
+    #[test]
+    fn array_find_index_interrupt_does_not_double_free_strings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = Runtime::new().expect("QuickJS runtime");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let limit = Arc::new(AtomicUsize::new(usize::MAX));
+        let c = Arc::clone(&calls);
+        let l = Arc::clone(&limit);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            c.fetch_add(1, Ordering::Relaxed) >= l.load(Ordering::Relaxed)
+        })));
+        let ctx = Context::full(&rt).expect("QuickJS context");
+        // Vary the phase before entering `find*` so the interrupt lands
+        // directly on `js_poll_interrupts` inside `js_array_find` at k >= 1.
+        for method in ["find", "findIndex", "findLast", "findLastIndex"] {
+            for pad in 0..32 {
+                calls.store(0, Ordering::Relaxed);
+                limit.store(0, Ordering::Relaxed);
+                let script = format!(
+                    r#"(function () {{
+                        var arr = JSON.parse('["s0","s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","s12","s13","s14","s15"]');
+                        for (var p = 0; p < {pad}; p++) {{}}
+                        for (var r = 0; r < 2000; r++) {{
+                            arr.{method}(function (s) {{ return s === "never"; }});
+                        }}
+                    }})();"#
+                );
+                ctx.with(|ctx| {
+                    let _ = ctx.eval::<(), _>(script);
+                });
+            }
+        }
+    }
 }

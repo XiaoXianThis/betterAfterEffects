@@ -4689,3 +4689,126 @@ fn source_text_key_value_matches_javascript_in_fast_engine() {
     }
     bae_anim::set_compiled_expressions(true);
 }
+
+/// Concurrent preview-style evaluation with `with_cancel` interrupting a `.jsx`
+/// library that calls `JSON.parse` + `Array.prototype.sort` + `findIndex`
+/// completes without crashing or poisoning later evaluations.
+#[test]
+fn concurrent_with_cancel_on_jsx_find_index_does_not_crash() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let lib_src = r#"{
+        module: {
+            grid_with_marker() {
+                var mk = thisComp.marker.nearestKey(thisLayer.time);
+                var data = JSON.parse(mk.comment);
+                let layers = [];
+                for (let i = 1; i <= thisComp.numLayers; i++) {
+                    const lay = thisComp.layer(i);
+                    if (data.show.includes(lay.name) && lay.enabled) {
+                        layers.push(lay);
+                    }
+                }
+                for (let r = 0; r < 60; r++) {
+                    layers.sort((a, b) =>
+                        data.show.findIndex(n => a.name === n)
+                        - data.show.findIndex(n => b.name === n)
+                    );
+                }
+                const idx = layers.findIndex(item => item.index == thisLayer.index);
+                return [idx * 100, 0, 0];
+            }
+        }
+    }"#;
+    let s = Arc::new(stage(|b| {
+        b.prim("/assets", PrimType::FOLDER)
+            .prim("/assets/lib_jsx", PrimType::ASSET)
+            .set("/assets/lib_jsx", "name", "lib.jsx")
+            .set("/assets/lib_jsx", "kind", Value::Enum("data".into()))
+            .set("/assets/lib_jsx", bae_model::data::FORMAT, "jsx")
+            .set("/assets/lib_jsx", bae_model::data::SOURCE, lib_src)
+            .prim(&format!("{MAIN}/markers"), PrimType::FOLDER)
+            .prim(&format!("{MAIN}/markers/m1"), PrimType::MARKER)
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "time",
+                Value::Time(secs(0.0)),
+            )
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "duration",
+                Value::Time(secs(10.0)),
+            )
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "comment",
+                r#"{"show":["L1","L2","L3","L4","L5","L6",""]}"#,
+            );
+        for name in ["L1", "L2", "L3", "L4", "L5", "L6"] {
+            let l = b.layer(MAIN, name, "solid");
+            b.set(&l, "in_point", Value::Time(secs(0.0)))
+                .set(&l, "out_point", Value::Time(secs(10.0)))
+                .expr(
+                    &l,
+                    "transform:position",
+                    Value::Vec3([0.0, 0.0, 0.0]),
+                    r#"footage("lib.jsx").sourceData.module.grid_with_marker()"#,
+                );
+        }
+    }));
+
+    // Prewarm one engine on a separate thread as the GUI startup does.
+    let pre = std::thread::spawn(bae_anim::prewarm_expressions);
+    pre.join().unwrap();
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let epoch = Arc::clone(&epoch);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                epoch.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    let workers: Vec<_> = (0..4)
+        .map(|tid| {
+            let s = Arc::clone(&s);
+            let epoch = Arc::clone(&epoch);
+            std::thread::spawn(move || {
+                let mut ev = bae_anim::Evaluator::new();
+                for iter in 0..25 {
+                    let expected = epoch.load(Ordering::Relaxed);
+                    let t = secs(0.1 * ((tid * 25 + iter) as f64 % 50.0));
+                    let _ = bae_anim::with_cancel(&epoch, expected, || {
+                        ev.evaluate_comp(&s, &p(MAIN), t)
+                    });
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    ticker.join().unwrap();
+
+    // After cancellations stop, evaluating cleanly produces exact results.
+    let ec = eval(&s, 1.0);
+    assert!(ec.errors.is_empty(), "{:?}", ec.errors);
+    for (i, name) in ["L1", "L2", "L3", "L4", "L5", "L6"].iter().enumerate() {
+        let x = ec
+            .layers
+            .iter()
+            .find(|l| &*l.name == *name)
+            .unwrap()
+            .transform
+            .position
+            .x;
+        assert_eq!(x, (i as f64) * 100.0, "{name}");
+    }
+}

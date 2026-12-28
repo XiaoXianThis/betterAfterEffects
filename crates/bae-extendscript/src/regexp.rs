@@ -131,7 +131,7 @@ pub struct Regexps {
     stop: Box<Stop>,
 }
 
-unsafe extern "C" fn timed_out(_rt: *mut q::JSRuntime, opaque: *mut c_void) -> c_int {
+unsafe extern "C" fn timed_out(_ctx: *mut q::JSContext, opaque: *mut c_void) -> c_int {
     // SAFETY: `opaque` is the `Stop` box its `Regexps` owns for as long as
     // the runtime lives.
     let stop = unsafe { &*opaque.cast::<Stop>() };
