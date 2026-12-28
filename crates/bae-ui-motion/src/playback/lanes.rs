@@ -417,6 +417,11 @@ pub(super) struct Coming {
 }
 
 impl Coming {
+    /// Non-blocking check for whether this frame's preparation has finished.
+    pub fn try_recv(&self) -> Result<Planned, std::sync::mpsc::TryRecvError> {
+        self.result.try_recv()
+    }
+
     /// Waits for it. `None` when nobody wants it any more (a seek, an edit, a
     /// stop) or there is none (it failed).
     pub fn wait(self, shared: &Shared) -> Option<Planned> {
@@ -662,16 +667,25 @@ fn run_lane(
         let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
         let wanted = || {
             let state = shared.state.lock().unwrap();
-            !state.shutdown
-                && state.epoch == epoch
-                && !(auto_drop && state.queued.len() > 1 && state.stale_for_realtime(time))
+            !state.shutdown && state.epoch == epoch
+        };
+        // Only skip a stale task *before* spending CPU on it, and only when
+        // another newer task is already queued behind it on this lane. Never
+        // discard a frame after evaluation has started (the render thread
+        // fast-forwards only when a newer prepared frame is already in hand),
+        // which prevents livelock when one frame takes longer than two steps.
+        let skip_before_start = auto_drop && load.load(Ordering::Relaxed) > 1 && {
+            let state = shared.state.lock().unwrap();
+            state.epoch == epoch && state.stale_for_realtime(time)
         };
         let started = Instant::now();
-        if !wanted() {
-            let mut state = shared.state.lock().unwrap();
-            if state.epoch == epoch && auto_drop && state.stale_for_realtime(time) {
-                state.queued.retain(|t| *t != time);
-                shared.changed.notify_all();
+        if skip_before_start || !wanted() {
+            if skip_before_start {
+                let mut state = shared.state.lock().unwrap();
+                if state.epoch == epoch {
+                    state.queued.retain(|t| *t != time);
+                    shared.changed.notify_all();
+                }
             }
         } else {
             #[cfg(test)]
@@ -721,13 +735,7 @@ fn run_lane(
                         let _ = result.send(planned);
                         local.look_ahead(&stage, time, &soon, shared);
                     }
-                    Ok(None) => {
-                        let mut state = shared.state.lock().unwrap();
-                        if state.epoch == epoch && auto_drop && state.stale_for_realtime(time) {
-                            state.queued.retain(|t| *t != time);
-                            shared.changed.notify_all();
-                        }
-                    }
+                    Ok(None) => {}
                     Err(error) => failed(shared, epoch, &scene, time, &error),
                 }
             }

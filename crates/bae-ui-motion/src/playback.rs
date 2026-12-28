@@ -2130,10 +2130,7 @@ impl PlaybackPreview {
             state.ready.retain(|s| s.time != time);
             self.shared.changed.notify_all();
         }
-        let registering = state
-            .ready
-            .iter()
-            .any(|s| s.time == time && s.image().is_none());
+        let registering = state.ready.iter().any(|s| s.image().is_none());
         if self.shown.is_none() && !self.missing {
             tracing::debug!(
                 "playback: no frame to show at {:.3} s (queued {:?}, ready {:?}, failed {})",
@@ -2453,73 +2450,111 @@ fn render_worker(
     drop(recycle);
     let last_done = Arc::new(Mutex::new(Instant::now()));
     let mut last: Option<Drawn> = None;
+    let mut peeked: Option<Coming> = None;
     // How often in a row the card had no memory for a frame.
     let mut no_memory = 0;
     loop {
-        let coming = match rx.try_recv() {
-            Ok(job) => job,
-            Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) => {
-                // Idle viewer: allocate the targets playback will render into.
-                if idle(&shared) {
-                    loop {
-                        let wanted = spares.lock().unwrap().wanted();
-                        let Some((size, format, charge)) = wanted else {
-                            break;
-                        };
-                        let target = OutputTarget::with_format(gpu.device(), size, format);
-                        spares.lock().unwrap().add(target, charge);
+        let coming = if let Some(job) = peeked.take() {
+            job
+        } else {
+            match rx.try_recv() {
+                Ok(job) => job,
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {
+                    // Idle viewer: allocate the targets playback will render into.
+                    if idle(&shared) {
+                        loop {
+                            let wanted = spares.lock().unwrap().wanted();
+                            let Some((size, format, charge)) = wanted else {
+                                break;
+                            };
+                            let target = OutputTarget::with_format(gpu.device(), size, format);
+                            spares.lock().unwrap().add(target, charge);
+                        }
                     }
-                }
-                // Playback waits for its clock between frames: the textures
-                // kept for the next frame go back to the memory budgets only
-                // once no frame came for a while.
-                match rx.recv_timeout(RENDERS_STOPPED) {
-                    Ok(job) => job,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {
-                        engine.renderer.set_continuous_preview(false);
-                        last = None;
-                        let Ok(job) = rx.recv() else {
-                            return;
-                        };
-                        engine.renderer.set_continuous_preview(true);
-                        job
+                    // Playback waits for its clock between frames: the textures
+                    // kept for the next frame go back to the memory budgets only
+                    // once no frame came for a while.
+                    match rx.recv_timeout(RENDERS_STOPPED) {
+                        Ok(job) => job,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {
+                            engine.renderer.set_continuous_preview(false);
+                            last = None;
+                            let Ok(job) = rx.recv() else {
+                                return;
+                            };
+                            engine.renderer.set_continuous_preview(true);
+                            job
+                        }
                     }
                 }
             }
         };
         let urgent = coming.urgent;
         bae_gpu::warm_up::raise_priority(urgent);
-        let Some(Planned {
-            job,
-            graph,
-            disk_key,
-        }) = coming.wait(&shared)
-        else {
+        let Some(mut planned) = coming.wait(&shared) else {
             continue;
         };
-        // Superseded by a seek, an edit or a stop while it waited, or behind
-        // the live playhead under Auto Drop Frames when newer work is queued.
+        // Superseded by a seek, an edit or a stop while it waited.
+        if shared.state.lock().unwrap().epoch != planned.job.epoch {
+            tracing::debug!(
+                "playback: {:.3} s dropped unrendered",
+                planned.job.time.as_seconds()
+            );
+            continue;
+        }
+        // Under Auto Drop Frames, if this frame is already behind the live
+        // playhead AND a newer prepared frame is already ready in `rx`, skip
+        // straight to the newest ready frame. We never drop the last ready
+        // frame in hand, guaranteeing forward progress without livelock.
         let auto_drop = shared
             .auto_drop_frames
             .load(std::sync::atomic::Ordering::Relaxed);
+        while auto_drop
+            && shared
+                .state
+                .lock()
+                .unwrap()
+                .stale_for_realtime(planned.job.time)
         {
-            let mut state = shared.state.lock().unwrap();
-            let superseded = state.epoch != job.epoch;
-            let stale_drop =
-                auto_drop && state.queued.len() > 1 && state.stale_for_realtime(job.time);
-            if superseded || stale_drop {
-                if stale_drop {
-                    state.queued.retain(|t| *t != job.time);
-                    shared.changed.notify_all();
+            let Ok(next) = rx.try_recv() else {
+                break;
+            };
+            match next.try_recv() {
+                Ok(newer) => {
+                    let mut state = shared.state.lock().unwrap();
+                    if state.epoch == planned.job.epoch {
+                        state.queued.retain(|t| *t != planned.job.time);
+                        shared.changed.notify_all();
+                    }
+                    let same_epoch = state.epoch == newer.job.epoch;
+                    drop(state);
+                    tracing::debug!(
+                        "playback: {:.3} s skipped for newer prepared {:.3} s",
+                        planned.job.time.as_seconds(),
+                        newer.job.time.as_seconds()
+                    );
+                    if same_epoch {
+                        planned = newer;
+                    } else {
+                        break;
+                    }
                 }
-                tracing::debug!(
-                    "playback: {:.3} s dropped unrendered",
-                    job.time.as_seconds()
-                );
-                continue;
+                Err(TryRecvError::Empty) => {
+                    peeked = Some(next);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {}
             }
+        }
+        let Planned {
+            job,
+            graph,
+            disk_key,
+        } = planned;
+        if shared.state.lock().unwrap().epoch != job.epoch {
+            continue;
         }
         let generations = (
             job.scene.key.sources,
@@ -3170,6 +3205,8 @@ fn deliver(
         .demand
         .as_ref()
         .is_some_and(|d| d.times.contains(&time));
+    let newer_ready = state.ready.iter().any(|s| s.time > time);
+    let show = requested || (state.for_display(time) && !newer_ready);
     let order = state.demand.as_ref().and_then(PlayOrder::of);
     let cache = &mut state.cache;
     if let Some(frame) = ram {
@@ -3202,7 +3239,7 @@ fn deliver(
     if !cache.ram.contains(&key) && !cache.uncached.contains(&time) {
         cache.uncached.push(time);
     }
-    if requested && !cache.frames.contains(&key) {
+    if show && !cache.frames.contains(&key) {
         cache.frames.insert(
             key.clone(),
             slot.clone(),
@@ -3213,7 +3250,7 @@ fn deliver(
         cache.frames.set_reads(&key, reads);
     }
     cache.revision += 1;
-    if requested {
+    if show {
         let current = true;
         publish(shared, state, Ready { slot, current }, true);
     } else {

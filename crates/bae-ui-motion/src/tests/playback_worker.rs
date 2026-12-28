@@ -2210,3 +2210,78 @@ fn auto_drop_frames_caches_ram_and_replays_per_frame_timings() {
         "Frame Render Time ({frame1_total:?}) should be at least the shape layer's Render Time ({frame1_shape:?})"
     );
 }
+
+/// Regression test for slow 60fps real-time playback with Auto Drop Frames ON:
+/// when each frame takes > 2 frame intervals to prepare/render (e.g. 50 ms at
+/// 60 fps), the pipeline must never livelock dropping every queued frame, and
+/// must continuously render and display advancing frames to the viewport.
+#[test]
+fn auto_drop_frames_slow_60fps_never_livelocks_and_displays_frames() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, _shape) = h.comp_with_layers();
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": solid,
+            "attr": "transform:rotation",
+            "source": "time * 180"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut worker = PlaybackPreview::new(gpu.clone(), registry.clone());
+    worker.set_auto_drop_frames(true);
+    // Simulate a heavy 60fps comp (~50 ms CPU eval + ~25 ms render > 2 frames).
+    worker.slow_down_cpu(Duration::from_millis(50));
+    worker.slow_down(Duration::from_millis(25));
+
+    let rate = FrameRate::FPS_60;
+    let total_frames = 360;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(total_frames));
+    let start = Instant::now();
+    let mut displayed: Vec<Time> = Vec::new();
+    // Simulate 1.2 s of 60 Hz real-time playback ticks.
+    while start.elapsed() < Duration::from_millis(1200) {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        let elapsed_frames = (start.elapsed().as_secs_f64() * 60.0) as i64 % total_frames;
+        let time = rate.frame_to_time(elapsed_frames);
+        if let Some((_, actual, _)) = worker.poll(
+            &h.stage,
+            &h.resources,
+            &path,
+            time,
+            rate,
+            range,
+            true,
+            0,
+            [1; 2],
+            false,
+            &h.ctx,
+        ) && displayed.last().copied() != Some(actual)
+        {
+            displayed.push(actual);
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(
+        worker.frames_rendered() >= 3,
+        "slow 60fps Auto Drop Frames must render frames without livelock, rendered={} prepared={} displayed={displayed:?} state={}",
+        worker.frames_rendered(),
+        worker.frames_prepared(),
+        worker.debug_state(),
+    );
+    assert!(
+        displayed.len() >= 3,
+        "viewport must continuously display advancing frames under Auto Drop Frames, displayed={displayed:?}"
+    );
+    assert!(
+        displayed.windows(2).all(|w| w[1] > w[0]),
+        "displayed frames must advance monotonically: {displayed:?}"
+    );
+}
