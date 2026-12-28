@@ -274,6 +274,14 @@ pub(crate) struct Executed {
     pub unfinished: bool,
     /// CPU time encoding each top-level layer, when timed.
     pub layer_times: Vec<(PrimPath, std::time::Duration)>,
+    /// CPU time spent waiting for GPU/paced submissions (`submitter.wait` /
+    /// `device.poll`), excluded from pure CPU encoding cost so frame timing
+    /// does not double-count GPU time.
+    pub wait: std::time::Duration,
+    /// GPU frame clock started immediately before the frame's first GPU
+    /// submission (after CPU batching and command encoding) so GPU time never
+    /// double-counts CPU work.
+    pub frame_clock: Option<bae_gpu::timer::FrameClock>,
     /// The frame converted into the requested RGBA8 target (when asked for),
     /// recorded in the frame's own submission.
     pub output: Option<crate::OutputTarget>,
@@ -349,6 +357,10 @@ pub(crate) struct Timing<'a> {
     /// Worker renders: leave the GPU to the UI every few milliseconds
     /// ([`submitter`]).
     pub paced: bool,
+    /// Start a [`bae_gpu::timer::FrameClock`] right before the frame's first
+    /// GPU submission so callers can measure pure GPU frame time without
+    /// counting preceding CPU encoding work.
+    pub frame_clock: bool,
 }
 
 /// Executes `graph` and submits it (a large one in parts, [`submitter`]).
@@ -458,17 +470,27 @@ pub(crate) fn execute(
             src.source.prefetch(&src.request);
         }
     }
-    // Work the sources share (vector rasters drawn in one pass), before the
-    // first of them renders.
+    let mut layer_cpu_times: Vec<(PrimPath, std::time::Duration)> = Vec::new();
+    // Work the sources share (vector rasters drawn in one pass, footage decode
+    // batches), before the first of them renders.
     let mut batches = crate::source::FrameBatches::new(gpu.clone());
-    batch_sources(graph, &needed, &mut batches);
+    let batched_owners = batch_sources(graph, &needed, &mut batches, timed, &mut layer_cpu_times);
     // Last: what is drawn comes first.
     for id in graph.ready.iter().filter(|id| !needed[id.index()]) {
         if let NodeKind::Source(src) = &graph.nodes[id.index()].kind {
             src.source.keep_ready(&mut batches, &src.request);
         }
     }
+    let flush_started = (timed && !batched_owners.is_empty()).then(std::time::Instant::now);
     batches.flush(pool);
+    if let Some(flush_started) = flush_started {
+        let owner = match batched_owners.as_slice() {
+            [] => crate::gpu_timer::StepOwner::None,
+            [(layer, _)] => crate::gpu_timer::StepOwner::Layer(layer.clone()),
+            _ => crate::gpu_timer::StepOwner::Composite(batched_owners),
+        };
+        crate::gpu_timer::add_step_time(&mut layer_cpu_times, &owner, flush_started.elapsed());
+    }
     // Composites an effect may overwrite (`writable_effect_layer`): drawn now
     // into a texture of their own, read by nothing but one effect (as a layer
     // it looks at), no cache keeping them. `overwritable` are their content
@@ -532,7 +554,6 @@ pub(crate) fn execute(
     // Per node: its image is not what it will be when the frame is complete.
     let mut late = vec![graph.incomplete || ctx.incomplete; graph.nodes.len()];
     let mut histogram = None;
-    let mut layer_cpu_times: Vec<(PrimPath, std::time::Duration)> = Vec::new();
     let drawn: Vec<bool> = (needed.iter().enumerate())
         .map(|(i, needed)| *needed && hits.get(i).is_none_or(Option::is_none))
         .collect();
@@ -584,6 +605,8 @@ pub(crate) fn execute(
     let effect_parts = effect_part_readers(graph);
     let readers = readers(graph, &parts, &effect_parts);
     let (mut recorded, mut in_parts) = (0, false);
+    let mut wait_time = std::time::Duration::ZERO;
+    let mut frame_clock: Option<bae_gpu::timer::FrameClock> = None;
     for (position, step) in steps.iter().enumerate() {
         let index = step.node;
         let node = &graph.nodes[index];
@@ -1340,15 +1363,20 @@ pub(crate) fn execute(
                 }),
             );
             ctx.flush_writes();
+            if timing.frame_clock && frame_clock.is_none() {
+                frame_clock = bae_gpu::timer::FrameClock::start(gpu);
+            }
             submitter.send(gpu, done, std::mem::take(&mut recorded), paced);
             in_parts = true;
         }
         if wait {
+            let wait_started = std::time::Instant::now();
             ctx.pipelines.forget_views(&mut once);
             submitter.wait()?;
             device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(bae_gpu::GpuError::from)?;
+            wait_time += wait_started.elapsed();
             dropped = 0;
         }
         // Free inputs whose last consumer this was.
@@ -1387,11 +1415,18 @@ pub(crate) fn execute(
     ctx.flush_writes();
     if in_parts {
         submitter.send(gpu, encoder, recorded, paced);
+        let wait_started = std::time::Instant::now();
         submitter.wait()?;
+        wait_time += wait_started.elapsed();
     } else {
         // Parts of a frame that failed.
+        let wait_started = std::time::Instant::now();
         submitter.wait()?;
+        wait_time += wait_started.elapsed();
         gpu.flush_writes();
+        if timing.frame_clock && frame_clock.is_none() {
+            frame_clock = bae_gpu::timer::FrameClock::start(gpu);
+        }
         gpu.queue().submit([encoder.finish()]);
     }
     ctx.pipelines.forget_views(&mut once);
@@ -1438,6 +1473,8 @@ pub(crate) fn execute(
         incomplete,
         unfinished,
         layer_times: layer_cpu_times,
+        wait: wait_time,
+        frame_clock,
         output,
         histogram,
         overwritable,
@@ -1507,11 +1544,37 @@ fn passed_on(graph: &RenderGraph, candidates: &[bool]) -> Vec<Option<usize>> {
 /// plug-in's effect is a group of its own: vector rasters drawn beside others come out a step
 /// apart in a pixel or two, and a plug-in may make a brush stroke of that. So its frame is
 /// the same whether others are drawn ahead with it or not, and whatever else the comp has.
-fn batch_sources(graph: &RenderGraph, needed: &[bool], batches: &mut crate::source::FrameBatches) {
+fn batch_sources(
+    graph: &RenderGraph,
+    needed: &[bool],
+    batches: &mut crate::source::FrameBatches,
+    timed: bool,
+    layer_cpu_times: &mut Vec<(PrimPath, std::time::Duration)>,
+) -> Vec<(PrimPath, u64)> {
     let mut done: Vec<bool> = needed.iter().map(|needed| !needed).collect();
-    let batch = |i: usize, batches: &mut crate::source::FrameBatches| {
+    let mut batched_owners: Vec<(PrimPath, u64)> = Vec::new();
+    let mut batch = |i: usize, batches: &mut crate::source::FrameBatches| {
         if let NodeKind::Source(src) = &graph.nodes[i].kind {
+            let started = timed.then(std::time::Instant::now);
             src.source.batch(batches, &src.request);
+            let touched = batches.take_touched();
+            if let Some(owner) = &graph.owners[i] {
+                if let Some(started) = started {
+                    crate::gpu_timer::add_step_time(
+                        layer_cpu_times,
+                        &crate::gpu_timer::StepOwner::Layer(owner.clone()),
+                        started.elapsed(),
+                    );
+                }
+                if touched {
+                    let area = u64::from(src.request.roi.width().max(1))
+                        * u64::from(src.request.roi.height().max(1));
+                    match batched_owners.iter_mut().find(|(l, _)| l == owner) {
+                        Some((_, w)) => *w = w.saturating_add(area),
+                        None => batched_owners.push((owner.clone(), area)),
+                    }
+                }
+            }
         }
     };
     let mut group = Vec::new();
@@ -1553,6 +1616,7 @@ fn batch_sources(graph: &RenderGraph, needed: &[bool], batches: &mut crate::sour
     for i in (0..done.len()).filter(|i| !done[*i]) {
         batch(i, batches);
     }
+    batched_owners
 }
 
 /// Nodes whose only reader in the graph is one effect reading them as a

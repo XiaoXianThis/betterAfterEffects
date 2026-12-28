@@ -142,6 +142,9 @@ pub(super) struct RenderEngine {
     /// How long the last frame rendered (not from the cache) took: AE's
     /// Frame Render Time under the Timeline.
     pub(super) render_time: Option<std::time::Duration>,
+    /// CPU time the last render spent waiting on paced/split GPU submissions
+    /// (`FrameStats::wait`), subtracted before adding GPU `FrameClock` time.
+    pub(super) render_wait: std::time::Duration,
     /// Float frames in the window's extended space while it is in the
     /// display's extended range (HDR previews), for 32-bpc projects (the
     /// viewer's, the live renderer's, and playback's when its scene is).
@@ -176,6 +179,7 @@ impl RenderEngine {
             anim: AnimEvaluator::new(None).with_purpose(RenderPurpose::Preview),
             layer_times: None,
             render_time: None,
+            render_wait: std::time::Duration::ZERO,
             extended: false,
             content_key: None,
             color: 0,
@@ -327,6 +331,9 @@ impl RenderEngine {
         };
         if !frame.from_cache {
             self.render_time = Some(started.elapsed());
+            self.render_wait = frame.stats.wait;
+        } else {
+            self.render_wait = std::time::Duration::ZERO;
         }
         self.content_key = frame.content_key;
         self.layer_times = (!frame.from_cache).then(|| (frame.comp.clone(), frame.layer_times));
@@ -1678,18 +1685,81 @@ impl GpuPreview {
                 }
             }
         }
-        if let Some((timed_comp, times)) = self.playback.take_layer_times() {
-            if measure && let Some(session) = resources.get::<crate::session::SharedSession>() {
-                let mut s = session.lock();
-                s.layer_times
-                    .retain(|layer, _| !timed_comp.is_prefix_of(layer));
-                s.layer_times.extend(times);
+        if let Some((timed_comp, eval_times, render_times)) = self.playback.take_layer_times() {
+            self.render_layer_times
+                .insert(timed_comp.clone(), render_times);
+            if !self.eval_layer_times.contains_key(&timed_comp) && !eval_times.is_empty() {
+                self.eval_layer_times.insert(timed_comp.clone(), eval_times);
             }
-            if timed_comp == *comp {
-                changed = false;
+            if measure {
+                self.publish_layer_times(resources, &timed_comp);
+                if timed_comp == *comp {
+                    changed = false;
+                }
             }
         }
         if measure && changed {
+            self.publish_layer_times(resources, comp);
+        }
+    }
+
+    /// Synchronizes Frame Render Time and per-layer Render Time from the
+    /// playback preview worker (both freshly rendered frames and cached GPU/RAM
+    /// frames currently under the playhead).
+    pub(crate) fn sync_playback_timings(
+        &mut self,
+        resources: &Resources,
+        comp: &bae_model::PrimPath,
+        measure: bool,
+        update_eval: bool,
+    ) {
+        self.playback.set_measure_layer_times(measure);
+        if let Some((timed_comp, eval_times, render_times)) = self.playback.take_layer_times() {
+            self.render_layer_times
+                .insert(timed_comp.clone(), render_times);
+            if (update_eval || !self.eval_layer_times.contains_key(&timed_comp))
+                && !eval_times.is_empty()
+            {
+                self.eval_layer_times.insert(timed_comp.clone(), eval_times);
+            }
+            if measure {
+                self.publish_layer_times(resources, &timed_comp);
+            }
+        }
+        let Some(shown) = self.playback.shown_timing() else {
+            return;
+        };
+        if shown.comp != *comp {
+            return;
+        }
+        if let Some(frame_time) = shown.frame_time
+            && let Some(session) = resources.get::<crate::session::SharedSession>()
+        {
+            session.lock().frame_render_time = Some(frame_time);
+        }
+        if !measure {
+            return;
+        }
+        let mut updated = false;
+        if let Some(render_times) = shown.render_layer_times
+            && self.render_layer_times.get(comp).map(Vec::as_slice) != Some(render_times.as_slice())
+        {
+            self.render_layer_times.insert(comp.clone(), render_times);
+            updated = true;
+        }
+        if (update_eval || !self.eval_layer_times.contains_key(comp))
+            && !shown.eval_layer_times.is_empty()
+            && self.eval_layer_times.get(comp).map(Vec::as_slice)
+                != Some(shown.eval_layer_times.as_ref())
+        {
+            self.eval_layer_times
+                .insert(comp.clone(), shown.eval_layer_times.to_vec());
+            updated = true;
+        }
+        let missing = resources
+            .get::<crate::session::SharedSession>()
+            .is_some_and(|s| !s.lock().layer_times.keys().any(|l| comp.is_prefix_of(l)));
+        if updated || missing {
             self.publish_layer_times(resources, comp);
         }
     }

@@ -77,8 +77,10 @@ pub struct FrameStats {
     pub mask_bytes_kept: u64,
     /// CPU time building the graph.
     pub build: Duration,
-    /// CPU time encoding and submitting.
+    /// CPU time encoding and submitting (excluding paced GPU waits).
     pub encode: Duration,
+    /// CPU time spent waiting for paced/split GPU submissions to drain.
+    pub wait: Duration,
 }
 
 /// A rendered frame: a premultiplied working-format image of the comp (or of
@@ -420,6 +422,11 @@ pub struct Renderer {
     effects: EffectLibrary,
     /// Measure per-layer render times ([`RenderedFrame::layer_times`]).
     layer_times: bool,
+    /// Start a [`bae_gpu::timer::FrameClock`] right before submitting each
+    /// rendered frame to measure pure GPU execution time.
+    frame_clock_enabled: bool,
+    /// Frame clock started for the most recent rendered frame.
+    frame_clock: Option<bae_gpu::timer::FrameClock>,
     /// `sampleImage` read-backs in flight.
     sample_jobs: crate::sample::SampleJobs,
     /// Timestamp queries for per-layer GPU times (created when needed).
@@ -666,6 +673,8 @@ impl Renderer {
             providers: SourceProviders::new(),
             effects: EffectLibrary::new(),
             layer_times: false,
+            frame_clock_enabled: false,
+            frame_clock: None,
             sample_jobs: Default::default(),
             gpu_timer: None,
             layer_times_cb: None,
@@ -740,6 +749,22 @@ impl Renderer {
             self.gpu_times.clear();
             self.pending_layer_times = None;
         }
+    }
+
+    /// Enables or disables starting a [`bae_gpu::timer::FrameClock`] right
+    /// before each frame's first GPU submission (retrieved via
+    /// [`Self::take_frame_clock`]).
+    pub fn set_frame_clock(&mut self, on: bool) {
+        self.frame_clock_enabled = on;
+        if !on {
+            self.frame_clock = None;
+        }
+    }
+
+    /// Takes the [`bae_gpu::timer::FrameClock`] started right before the most
+    /// recent rendered frame's GPU submission, if any.
+    pub fn take_frame_clock(&mut self) -> Option<bae_gpu::timer::FrameClock> {
+        self.frame_clock.take()
     }
 
     /// Registers a callback invoked whenever per-layer GPU timestamps finish
@@ -1595,6 +1620,7 @@ impl Renderer {
         // Failures of this frame's effects only.
         let _ = crate::effect::take_effect_failures();
         let _ = crate::effect::take_effect_shortages();
+        self.frame_clock = None;
         let executed = execute(
             &self.gpu,
             &mut self.pipelines,
@@ -1623,10 +1649,12 @@ impl Renderer {
                 cpu: self.layer_times,
                 gpu: self.gpu_timer.as_mut(),
                 paced: self.paced,
+                frame_clock: self.frame_clock_enabled,
             },
             output,
             probe.and_then(|(node, _)| Some((node, self.probe_pass.ready(self.gpu.device())?))),
         )?;
+        self.frame_clock = executed.frame_clock;
         let effect_failures = crate::effect::take_effect_failures();
         let effect_shortages = crate::effect::take_effect_shortages();
         footage_failures.extend(crate::footage::take_footage_failures());
@@ -1647,7 +1675,7 @@ impl Renderer {
         self.overwritten_before.clear();
         self.overwritten_before
             .extend(executed.overwritable.iter().copied());
-        let encode = encode_start.elapsed();
+        let encode = encode_start.elapsed().saturating_sub(executed.wait);
         self.pool.end_frame();
         self.shadow_maps.end_frame();
         bae_model::cache_memory::next_frame();
@@ -1690,6 +1718,7 @@ impl Renderer {
                     mask_bytes_kept: self.mask_buffers.kept_bytes(),
                     build,
                     encode,
+                    wait: executed.wait,
                 },
                 warnings,
                 effect_failures,
@@ -1877,6 +1906,7 @@ impl Renderer {
                     cpu: false,
                     gpu: None,
                     paced: false,
+                    frame_clock: false,
                 },
                 None,
                 None,

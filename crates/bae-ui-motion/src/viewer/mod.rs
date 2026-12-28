@@ -1780,10 +1780,16 @@ impl Panel for CompositionViewer {
                 let mut shown_now = false;
                 let per_refresh = playback.as_ref().filter(|_| skip == 0);
                 let per_refresh = per_refresh.map_or(1, |pb| pb.frames_per_refresh());
+                let frame_nr = ui.ctx().cumulative_frame_nr();
+                let measure = session
+                    .lock()
+                    .timing_column_frame
+                    .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
                 gpu.playback.set_per_refresh(per_refresh);
                 gpu.playback
                     .set_auto_drop_frames(auto_drop && playback.is_some() && caching.is_none());
                 gpu.playback.set_scrubbing(cti_scrubbing);
+                gpu.playback.set_measure_layer_times(measure);
                 if let Some((image, actual, errors)) = gpu.playback.poll(
                     cx.stage,
                     cx.resources,
@@ -1878,13 +1884,20 @@ impl Panel for CompositionViewer {
         if self.gpu.is_none() && playback.as_ref().is_some_and(|pb| pb.caching.is_some()) {
             session.lock().finish_cache(&info, false);
         }
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let measure = session
+            .lock()
+            .timing_column_frame
+            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
         if playback.is_some() && self.gpu.is_some() && !editing {
             // (What was drawn here before is older from now on.)
-            if completed.is_some()
-                && let Some(g) = self.gpu.as_mut()
-                && let Some(frame) = g.playback.shown_texture()
-            {
-                g.show_cached(frame);
+            if let Some(g) = self.gpu.as_mut() {
+                if completed.is_some()
+                    && let Some(frame) = g.playback.shown_texture()
+                {
+                    g.show_cached(frame);
+                }
+                g.sync_playback_timings(cx.resources, &info.path, measure, true);
             }
             let completed = keep_picture(
                 &mut self.last_picture,
@@ -1986,11 +1999,6 @@ impl Panel for CompositionViewer {
         // The evaluation of the last frame when nothing changed since, and
         // after an edit only the layers it touched evaluated again; shared
         // with the live renderer, copied only when drags change it here.
-        let frame_nr = ui.ctx().cumulative_frame_nr();
-        let measure = session
-            .lock()
-            .timing_column_frame
-            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
         let (mut comp, eval_time, eval_layer_times) =
             if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
                 match async_eval.evaluate_comp(
@@ -2219,12 +2227,14 @@ impl Panel for CompositionViewer {
                 )
             })
         } else {
-            if completed.is_some()
-                && let Some(g) = self.gpu.as_mut()
-                && let Some(frame) = g.playback.shown_texture()
-            {
-                session.lock().channel_frame = g.playback.shown_channels();
-                g.show_cached(frame);
+            if let Some(g) = self.gpu.as_mut() {
+                if completed.is_some()
+                    && let Some(frame) = g.playback.shown_texture()
+                {
+                    session.lock().channel_frame = g.playback.shown_channels();
+                    g.show_cached(frame);
+                }
+                g.sync_playback_timings(cx.resources, &info.path, measure, false);
             }
             // Once the comp is on screen: the warm-up never delays the first
             // picture.

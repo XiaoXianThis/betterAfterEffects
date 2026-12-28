@@ -813,10 +813,8 @@ pub(super) fn worker(
                 });
                 state.ahead = ahead.iter().map(|c| c.time).collect();
                 let urgent = state.demand.as_ref().is_some_and(|d| d.idle.is_none());
-                let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
                 let scrubbing = shared.scrubbing.load(Ordering::Relaxed);
-                let last_cost = Duration::from_nanos(shared.last_cost_ns.load(Ordering::Relaxed));
-                match state.next_frame(auto_drop, scrubbing, last_cost) {
+                match state.next_frame(scrubbing) {
                     Work::Render(scene, time, stride) => {
                         state.queued.push(time);
                         let cached = state.cache.ram.get(&scene.key.frame(time)).cloned();

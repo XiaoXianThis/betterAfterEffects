@@ -13,8 +13,9 @@ use bae_model::PrimPath;
 
 /// Most timestamps per frame (wgpu's query set limit).
 const MAX_QUERIES: u32 = 4096;
-/// Readback buffers in flight.
-const SLOTS: usize = 3;
+/// Readback buffers in flight (sized above playback's pipeline depth so
+/// pipelined preview frames never starve GPU timestamp slots).
+const SLOTS: usize = 6;
 /// Sanity cap on a single step's GPU duration (guards against driver/wraparound glitches).
 const MAX_STEP_NANOS: f64 = 60.0e9;
 
@@ -512,10 +513,10 @@ impl GpuTimer {
                             false
                         }
                     };
+                    if let Some(cb) = callback {
+                        cb(&sample.comp, &sample.total);
+                    }
                     if stored {
-                        if let Some(cb) = callback {
-                            cb(&sample.comp, &sample.total);
-                        }
                         bae_gpu::warm_up::request_redraw();
                     }
                 }

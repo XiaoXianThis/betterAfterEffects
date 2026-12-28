@@ -18,12 +18,43 @@ use bae_gpu::{
 use bae_model::{FrameRate, PrimPath, Stage, Time, TimeRange};
 use bae_render::cache::{FrameCache, FrameKey};
 use bae_render::{AnimEvaluator, IRect, OutputTarget, RenderPurpose};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 type LayerTimesList = Vec<(PrimPath, Duration)>;
-type CompLayerTimes = (PrimPath, LayerTimesList);
+/// Newest per-layer timing reported by the playback worker:
+/// `(comp, eval_layer_times, render_layer_times)` where `render_layer_times`
+/// holds pure render (CPU + GPU) times without expression eval.
+pub(super) type PlaybackLayerTimes = (PrimPath, LayerTimesList, LayerTimesList);
+
+/// Render-side timing captured for a [`Picture`] and carried across GPU/RAM
+/// caches so cached (green) frames still report their real render cost.
+#[derive(Default)]
+pub(super) struct RenderTiming {
+    /// Plan + pure CPU encode + GPU time (excludes expression evaluation).
+    pub(super) render_time: std::sync::OnceLock<Duration>,
+    /// Per-layer render (CPU + GPU) times recorded when the Render Time column
+    /// was enabled; `None` if rendered while layer timing was off.
+    pub(super) layer_times: Mutex<Option<(PrimPath, LayerTimesList)>>,
+}
+
+impl RenderTiming {
+    pub(super) fn has_layer_times(&self) -> bool {
+        self.layer_times.lock().unwrap().is_some()
+    }
+}
+
+/// Timing metadata for the frame currently displayed by [`PlaybackPreview`].
+pub(super) struct ShownTiming {
+    pub(super) comp: PrimPath,
+    /// Total frame render time (`eval + plan + pure CPU + GPU`), once known.
+    pub(super) frame_time: Option<Duration>,
+    /// Per-layer expression evaluation times recorded when this frame evaluated.
+    pub(super) eval_layer_times: Arc<[(PrimPath, Duration)]>,
+    /// Per-layer render (CPU + GPU) times recorded when this frame rendered.
+    pub(super) render_layer_times: Option<LayerTimesList>,
+}
 
 pub(crate) mod idle;
 mod lanes;
@@ -145,12 +176,17 @@ pub(crate) struct ShownFrame {
 
 /// A frame of the comp at the viewer's.
 struct Slot {
+    comp: PrimPath,
     time: Time,
     errors: Vec<AttrError>,
     /// The frame this one shows the picture of, when it is the same: footage
     /// of 24 frames a second in a comp of 60 is a new picture for two frames
     /// in five.
     same_as: Option<Time>,
+    /// Wall-clock expression evaluation time for this frame.
+    eval_time: Duration,
+    /// Per-layer expression evaluation times for this frame.
+    eval_layer_times: Arc<[(PrimPath, Duration)]>,
     picture: Arc<Picture>,
 }
 
@@ -171,11 +207,19 @@ impl Slot {
     }
 
     /// The frame at `time` is the same picture.
-    fn again(&self, time: Time) -> Arc<Slot> {
+    fn again(
+        &self,
+        time: Time,
+        eval_time: Duration,
+        eval_layer_times: Arc<[(PrimPath, Duration)]>,
+    ) -> Arc<Slot> {
         Arc::new(Slot {
+            comp: self.comp.clone(),
             time,
             errors: self.errors.clone(),
             same_as: Some(self.same_as.unwrap_or(self.time)),
+            eval_time,
+            eval_layer_times,
             picture: self.picture.clone(),
         })
     }
@@ -197,6 +241,8 @@ struct Picture {
     /// Its content key as drawn (0: unknown): kept through an edit that does
     /// not change it ([`bae_render::FrameCache::suspect_with`]).
     content_key: u64,
+    /// Recorded render timing shared across GPU and RAM cache entries.
+    render_timing: Arc<RenderTiming>,
 }
 
 impl Drop for Picture {
@@ -830,8 +876,9 @@ impl Mailbox {
         live_epoch.store(self.epoch, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Under Auto Drop Frames, whether `time` has already fallen behind the
-    /// live playhead `d.at` during real-time playback.
+    /// Under Auto Drop Frames, whether `time` has fallen behind the live
+    /// playhead `d.at` by at least two playback steps (leaving one step of
+    /// vsync slack so full-FPS pipelined playback never drops healthy frames).
     fn stale_for_realtime(&self, time: Time) -> bool {
         let Some(d) = &self.demand else {
             return false;
@@ -841,31 +888,17 @@ impl Mailbox {
         }
         let frames = d.rate.time_to_frame(d.range.duration()).max(1);
         let until = d.until(time);
-        if d.looping {
-            until > frames / 2
+        let behind = if d.looping {
+            if until > frames / 2 {
+                frames - until
+            } else {
+                0
+            }
         } else {
-            until < 0
-        }
-    }
-
-    /// Under Auto Drop Frames, whether rendering is currently slower than the
-    /// requested playback rate so queuing multiple future frames ahead only
-    /// produces obsolete work.
-    fn falling_behind(&self, last_cost: Duration) -> bool {
-        let Some(d) = &self.demand else {
-            return false;
+            (-until).max(0)
         };
-        if d.stands_still() {
-            return false;
-        }
-        let effective = match self.pace {
-            Some(pace) => pace.max(last_cost),
-            None if !last_cost.is_zero() => last_cost,
-            None => return false,
-        };
-        let stride = f64::from(d.skip) + 1.0;
-        let budget = Duration::from_secs_f64(stride / d.preview_fps.max(1.0));
-        effective > budget.mul_f64(1.15)
+        let stride = i64::from(d.skip) + 1;
+        behind >= 2 * stride
     }
 
     /// The playhead was dragged on while a frame of `epoch` was drawn. It
@@ -917,10 +950,12 @@ impl Mailbox {
     }
 
     /// The next frame to draw, in the order they are played; with [`DEPTH`]
-    /// of them on their way, the next to prepare for later.
-    fn next_frame(&mut self, auto_drop: bool, scrubbing: bool, last_cost: Duration) -> Work {
-        let low_latency = scrubbing || (auto_drop && self.falling_behind(last_cost));
-        if low_latency {
+    /// of them on their way, the next to prepare for later. During interactive
+    /// playhead scrubbing, cap in-flight work to 1 frame for minimum latency;
+    /// during playback keep full [`DEPTH`] pipelining so full-FPS comps stay
+    /// smooth and fill the RAM preview cache.
+    fn next_frame(&mut self, scrubbing: bool) -> Work {
+        if scrubbing {
             return if self.queued.is_empty() {
                 self.next_wanted(false, true)
             } else {
@@ -1218,18 +1253,17 @@ struct Shared {
     /// Mirrors `Mailbox::epoch` for lock-free cooperative expression cancellation
     /// (`bae_anim::with_cancel`) inside playback evaluation lanes.
     live_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Most recent completed frame's total cost (eval + plan + cpu + gpu) in ns,
-    /// used lock-free by `falling_behind()`.
-    last_cost_ns: std::sync::atomic::AtomicU64,
     /// Whether Preview ▸ Auto Drop Frames is active for real-time playback.
     auto_drop_frames: std::sync::atomic::AtomicBool,
     /// Whether the user is actively scrubbing the timeline playhead.
     scrubbing: std::sync::atomic::AtomicBool,
     /// Whether the Timeline's Render Time column is currently visible.
     measure_layer_times: std::sync::atomic::AtomicBool,
-    /// Newest per-layer render times `(comp, eval + cpu + gpu)` measured on
-    /// the playback render thread.
-    layer_times: Mutex<Option<CompLayerTimes>>,
+    /// Monotonic frame sequence number for ordering async per-layer GPU timings.
+    timing_seq: std::sync::atomic::AtomicU64,
+    /// Newest per-layer timings `(seq, (comp, eval_times, render_times))`
+    /// measured on the playback render thread.
+    layer_times: Mutex<Option<(u64, PlaybackLayerTimes)>>,
 }
 
 pub(super) struct PlaybackPreview {
@@ -1267,36 +1301,45 @@ impl PlaybackPreview {
     }
 
     /// Enables or disables per-layer Render Time measurement on playback frames.
-    /// When toggled on while parked on an already-cached frame, evicts that
-    /// frame once so the background worker renders and measures it without
-    /// blocking the UI thread.
     pub(super) fn set_measure_layer_times(&self, on: bool) {
-        let was = self
-            .shared
+        self.shared
             .measure_layer_times
-            .swap(on, std::sync::atomic::Ordering::Relaxed);
-        if on && !was {
-            let mut state = self.shared.state.lock().unwrap();
-            let target = state
-                .demand
-                .as_ref()
-                .map(|d| (d.scene.key.frame(d.at), d.at));
-            if let Some((key, at)) = target {
-                let had = state.cache.frames.contains(&key) || state.cache.ram.contains(&key);
-                if had {
-                    state.cache.frames.remove(&key);
-                    state.cache.ram.remove(&key);
-                    state.ready.retain(|s| s.time != at);
-                    self.shared.changed.notify_all();
-                }
-            }
-        }
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Takes the newest per-layer render times `(comp, eval + cpu + gpu)`
+    /// Takes the newest per-layer timings `(comp, eval_times, render_times)`
     /// produced by the playback worker since the last call.
-    pub(super) fn take_layer_times(&self) -> Option<CompLayerTimes> {
-        self.shared.layer_times.lock().unwrap().take()
+    pub(super) fn take_layer_times(&self) -> Option<PlaybackLayerTimes> {
+        self.shared
+            .layer_times
+            .lock()
+            .unwrap()
+            .take()
+            .map(|(_, times)| times)
+    }
+
+    /// Recorded timing for the frame currently shown by this preview (including
+    /// frames served from GPU or RAM caches).
+    pub(super) fn shown_timing(&self) -> Option<ShownTiming> {
+        let shown = self.shown.as_ref()?;
+        let frame_time = shown
+            .render_timing
+            .render_time
+            .get()
+            .map(|render| shown.eval_time + *render);
+        let render_layer_times = shown
+            .render_timing
+            .layer_times
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, times)| times.clone());
+        Some(ShownTiming {
+            comp: shown.comp.clone(),
+            frame_time,
+            eval_layer_times: shown.eval_layer_times.clone(),
+            render_layer_times,
+        })
     }
 
     pub(super) fn new(gpu: Arc<GpuContext>, registry: Arc<ViewportTextureRegistry>) -> Self {
@@ -2058,6 +2101,35 @@ impl PlaybackPreview {
             state.late = None;
         }
         state.followed |= shown_current;
+        // When parked (not playing or scrubbing) with the Render Time column
+        // visible on a cached frame rendered before measurement was enabled,
+        // re-render just this single frame in the background while keeping the
+        // cached picture on screen.
+        let measure = self
+            .shared
+            .measure_layer_times
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let scrubbing = self
+            .shared
+            .scrubbing
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if measure
+            && !scrubbing
+            && shown_current
+            && state.demand.as_ref().is_some_and(Demand::stands_still)
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.time == time && !s.render_timing.has_layer_times())
+            && !state.queued.contains(&time)
+            && !state.failed.contains(&time)
+            && !state.uploading.contains(&time)
+        {
+            state.cache.frames.remove(&frame_key);
+            state.cache.ram.remove(&frame_key);
+            state.ready.retain(|s| s.time != time);
+            self.shared.changed.notify_all();
+        }
         let registering = state
             .ready
             .iter()
@@ -2355,25 +2427,11 @@ fn render_worker(
     let mut engine = RenderEngine::new(gpu.clone(), 0);
     // A worker: its frames never hold the UI's frames back on the GPU.
     engine.renderer.yield_to_ui(true);
+    // Start FrameClock right before the frame's first GPU submission so GPU
+    // timing never includes preceding CPU batching / encoding work.
+    engine.renderer.set_frame_clock(true);
     // Frames follow one another while jobs are queued (see the idle branch).
     engine.renderer.set_continuous_preview(true);
-    let eval_layers_by_comp: Arc<Mutex<HashMap<PrimPath, LayerTimesList>>> = Arc::default();
-    {
-        let shared = shared.clone();
-        let eval_layers_by_comp = eval_layers_by_comp.clone();
-        engine
-            .renderer
-            .set_layer_times_callback(Some(Arc::new(move |comp, render_times| {
-                let eval_times = eval_layers_by_comp
-                    .lock()
-                    .unwrap()
-                    .get(comp)
-                    .cloned()
-                    .unwrap_or_default();
-                let merged = crate::gpu_preview::merge_eval_and_render(&eval_times, render_times);
-                *shared.layer_times.lock().unwrap() = Some((comp.clone(), merged));
-            })));
-    }
     let mut synced = None;
     // The project version the engine's evaluator caches hold.
     let mut evaluated: Option<u64> = None;
@@ -2544,6 +2602,9 @@ fn render_worker(
                 })
             };
             let (shared, registry, spares) = (shared.clone(), registry.clone(), spares.clone());
+            let comp = job.scene.key.path.clone();
+            let eval_time = job.eval_time;
+            let eval_layer_times: Arc<[(PrimPath, Duration)]> = job.eval_layer_times.into();
             let errors = job.errors;
             d.read_async(
                 key,
@@ -2568,11 +2629,15 @@ fn render_worker(
                         target: Some(target),
                         spares,
                         content_key: 0,
+                        render_timing: Arc::default(),
                     };
                     let slot = Arc::new(Slot {
+                        comp,
                         time,
                         errors,
                         same_as: None,
+                        eval_time,
+                        eval_layer_times,
                         picture: Arc::new(picture),
                     });
                     match registry.publish(slot.id, &slot.texture, wgpu::FilterMode::Linear) {
@@ -2598,15 +2663,14 @@ fn render_worker(
                 && last.slot.errors.is_empty()
                 && job.errors.is_empty()
         });
-        let same = same.map(|last| (last.slot.again(job.time), last.ram.clone()));
-        // The frame's render cost (what the disk cache and Adaptive
-        // Resolution weigh): the CPU time of the render call plus the GPU
-        // time of its own work, not the time it waited in the queue nor how
-        // late its completion was noticed.
-        let clock = match same {
-            Some(_) => None,
-            None => bae_gpu::timer::FrameClock::start(&gpu),
-        };
+        let eval_layer_times_arc: Arc<[(PrimPath, Duration)]> = job.eval_layer_times.clone().into();
+        let same = same.map(|last| {
+            (
+                last.slot
+                    .again(job.time, job.eval_time, eval_layer_times_arc.clone()),
+                last.ram.clone(),
+            )
+        });
         #[cfg(test)]
         if same.is_none() {
             std::thread::sleep(Duration::from_millis(
@@ -2631,11 +2695,28 @@ fn render_worker(
             .measure_layer_times
             .load(std::sync::atomic::Ordering::Relaxed);
         engine.renderer.set_layer_times(measure);
-        if measure {
-            eval_layers_by_comp
-                .lock()
-                .unwrap()
-                .insert(job.scene.key.path.clone(), job.eval_layer_times.clone());
+        let frame_seq = shared
+            .timing_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let render_timing = Arc::new(RenderTiming::default());
+        if measure && same.is_none() {
+            let shared_cb = shared.clone();
+            let timing_cb = render_timing.clone();
+            let eval_cb = job.eval_layer_times.clone();
+            engine
+                .renderer
+                .set_layer_times_callback(Some(Arc::new(move |comp, render_times| {
+                    let render_vec = render_times.to_vec();
+                    *timing_cb.layer_times.lock().unwrap() =
+                        Some((comp.clone(), render_vec.clone()));
+                    let mut guard = shared_cb.layer_times.lock().unwrap();
+                    if guard.as_ref().is_none_or(|(seq, _)| frame_seq >= *seq) {
+                        *guard = Some((frame_seq, (comp.clone(), eval_cb.clone(), render_vec)));
+                    }
+                })));
+        } else {
+            engine.renderer.set_layer_times_callback(None);
         }
         let render = || {
             let spare = spares.lock().unwrap().take();
@@ -2709,11 +2790,15 @@ fn render_worker(
                     target: Some(target),
                     spares: spares.clone(),
                     content_key: engine.content_key.unwrap_or(0),
+                    render_timing: render_timing.clone(),
                 };
                 let slot = Arc::new(Slot {
+                    comp: job.scene.key.path.clone(),
                     time: job.time,
                     errors: job.errors,
                     same_as: None,
+                    eval_time: job.eval_time,
+                    eval_layer_times: eval_layer_times_arc.clone(),
                     picture: Arc::new(picture),
                 });
                 registry
@@ -2739,14 +2824,19 @@ fn render_worker(
                         .rendered
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if measure && let Some((comp, cpu_times)) = engine.layer_times.take() {
-                    let merged = crate::gpu_preview::merge_eval_and_render(
-                        &job.eval_layer_times,
-                        &cpu_times,
-                    );
+                if same.is_none()
+                    && measure
+                    && let Some((comp, cpu_times)) = engine.layer_times.take()
+                {
+                    {
+                        let mut slot_times = slot.render_timing.layer_times.lock().unwrap();
+                        if slot_times.is_none() {
+                            *slot_times = Some((comp.clone(), cpu_times.clone()));
+                        }
+                    }
                     let mut guard = shared.layer_times.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some((comp, merged));
+                    if guard.as_ref().is_none_or(|(seq, _)| frame_seq > *seq) {
+                        *guard = Some((frame_seq, (comp, job.eval_layer_times.clone(), cpu_times)));
                     }
                 }
                 tracing::debug!(
@@ -2775,32 +2865,30 @@ fn render_worker(
                 let (report, resolution) = (shared.cost.clone(), scene.key.resolution);
                 let eval_time = job.eval_time;
                 let plan_time = job.plan_time;
+                let clock = if same.is_none() {
+                    engine.renderer.take_frame_clock()
+                } else {
+                    None
+                };
                 let timed = clock.is_some() || same.is_some();
                 if let Some(clock) = clock {
-                    let (cost, report, shared_cost) =
-                        (cost.clone(), report.clone(), shared.clone());
-                    let cpu = plan_time + started.elapsed();
+                    let (cost, report) = (cost.clone(), report.clone());
+                    let render_timing = slot.render_timing.clone();
+                    // Exclude paced `submitter.wait()` stalls from CPU time so
+                    // `cpu + gpu_time` never double-counts GPU wait time.
+                    let cpu = plan_time + started.elapsed().saturating_sub(engine.render_wait);
                     clock.stop_after(&gpu, Some(&slot.texture), move |gpu_time| {
                         let took = cpu + gpu_time;
                         let _ = cost.set(took);
+                        let _ = render_timing.render_time.set(took);
                         report.record_with_eval(resolution, took, eval_time);
-                        shared_cost.last_cost_ns.store(
-                            (eval_time + took).as_nanos().min(u64::MAX as u128) as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
                         bae_gpu::warm_up::request_redraw();
                     });
                 }
                 let scrubbing = shared.scrubbing.load(std::sync::atomic::Ordering::Relaxed);
-                let last_cost = Duration::from_nanos(
-                    shared
-                        .last_cost_ns
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                );
                 let capture = {
                     let state = shared.state.lock().unwrap();
-                    let low_latency = scrubbing || (auto_drop && state.falling_behind(last_cost));
-                    !low_latency
+                    !scrubbing
                         && state.epoch == epoch
                         && !state.shutdown
                         && slot.bytes <= state.cache.ram.capacity()
@@ -2867,7 +2955,7 @@ fn render_worker(
                     } else {
                         Some(publish_frame)
                     };
-                    let shared_cost = d_shared.clone();
+                    let fallback_timing = d_slot.render_timing.clone();
                     gpu.queue().on_submitted_work_done(move || {
                         // Without GPU timestamps: from the later of the
                         // render's start and the previous completion.
@@ -2878,11 +2966,8 @@ fn render_worker(
                         drop(last);
                         if !timed {
                             let _ = cost.set(took);
+                            let _ = fallback_timing.render_time.set(took);
                             report.record_with_eval(resolution, took, eval_time);
-                            shared_cost.last_cost_ns.store(
-                                (eval_time + took).as_nanos().min(u64::MAX as u128) as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
                             bae_gpu::warm_up::request_redraw();
                         }
                         if let Some(publish_frame) = on_complete {
@@ -4211,7 +4296,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_drop_frames_caps_queue_and_detects_stale_frames() {
+    fn auto_drop_frames_keeps_pipelining_and_drops_truly_stale_frames() {
         let rate = FrameRate::FPS_30;
         let path = PrimPath::new("/comps/c").unwrap();
         let stage = Stage::new();
@@ -4259,29 +4344,20 @@ mod tests {
             demand: Some(demand),
             ..Mailbox::default()
         };
-        // Frames behind playhead (f(10)) are stale; frames at or just ahead are fresh.
+        // Frames 2+ steps behind playhead (f(10)) are stale; 1 step behind has
+        // vsync slack so full-FPS pipelined playback never drops healthy frames.
         assert!(mailbox.stale_for_realtime(f(5)));
-        assert!(mailbox.stale_for_realtime(f(9)));
+        assert!(mailbox.stale_for_realtime(f(8)));
+        assert!(!mailbox.stale_for_realtime(f(9)));
         assert!(!mailbox.stale_for_realtime(f(10)));
         assert!(!mailbox.stale_for_realtime(f(11)));
-        // Fast rendering (10 ms < 33.3 ms budget) is not falling behind.
-        assert!(!mailbox.falling_behind(Duration::from_millis(10)));
-        // Slow rendering (80 ms > 33.3 ms budget) triggers low-latency depth-1 queueing.
-        assert!(mailbox.falling_behind(Duration::from_millis(80)));
+        // Playback always keeps DEPTH pipelining so full-FPS comps fill RAM cache.
         mailbox.queued.push(f(10));
         assert!(matches!(
-            mailbox.next_frame(true, false, Duration::from_millis(80)),
-            Work::Wait
-        ));
-        // Normal fast playback still pipelines up to DEPTH.
-        assert!(matches!(
-            mailbox.next_frame(true, false, Duration::from_millis(10)),
+            mailbox.next_frame(false),
             Work::Render(_, t, _) if t == f(11)
         ));
-        // Scrubbing always caps in-flight work to 1 frame even when fast.
-        assert!(matches!(
-            mailbox.next_frame(false, true, Duration::from_millis(5)),
-            Work::Wait
-        ));
+        // Interactive scrubbing caps in-flight work to 1 frame for low latency.
+        assert!(matches!(mailbox.next_frame(true), Work::Wait));
     }
 }

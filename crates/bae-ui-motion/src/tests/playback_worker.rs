@@ -2031,3 +2031,182 @@ fn frames_that_show_the_same_picture_are_drawn_once() {
     assert!((13..18).all(|frame| picture(frame) == first));
     assert!(picture(18) != first && picture(11) != first);
 }
+
+/// End-to-end GPU verification of:
+/// 1. Auto Drop Frames keeps full pipelining and fills RAM cache on fast comps.
+/// 2. Playback per-layer GPU + eval render times survive `sync_timings` refreshes.
+/// 3. All-green cached playback dynamically updates both Frame Render Time and
+///    per-layer Render Time as the playhead moves across cached frames.
+#[test]
+fn auto_drop_frames_caches_ram_and_replays_per_frame_timings() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, shape) = h.comp_with_layers();
+    // Frame 0 is light; frames 1+ run a measurable expression loop so frame 0
+    // and frame 1 have distinct real render times even after both are cached.
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": shape,
+            "attr": "transform:rotation",
+            "source": "let n = time > 0.01 ? 150000 : 10; let k = 0; for (let i = 0; i < n; i++) { k = (k + i) % 7; } k + time * 30;"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut preview = crate::gpu_preview::GpuPreview::with(gpu.clone(), registry.clone());
+    preview.playback.set_auto_drop_frames(true);
+    preview.playback.set_measure_layer_times(true);
+
+    let rate = FrameRate::FPS_30;
+    let frames = 4;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(frames));
+    let deadline = crate::tests::hang_deadline();
+
+    let poll_frame =
+        |preview: &mut crate::gpu_preview::GpuPreview, frame: i64, wait_timing: bool| {
+            let time = rate.frame_to_time(frame);
+            loop {
+                for e in registry.snapshot() {
+                    if e.texture.is_some() {
+                        registry.set_display_handle(e.id, Some(e.id.raw()));
+                    }
+                }
+                preview.poll();
+                if let Some((_, actual, _)) = preview.playback.poll(
+                    &h.stage,
+                    &h.resources,
+                    &path,
+                    time,
+                    rate,
+                    range,
+                    true,
+                    0,
+                    [1; 2],
+                    false,
+                    &h.ctx,
+                ) {
+                    preview.sync_playback_timings(&h.resources, &path, true, true);
+                    if actual == time {
+                        let timing_ready = !wait_timing
+                            || preview.playback.shown_timing().is_some_and(|t| {
+                                t.frame_time.is_some() && t.render_layer_times.is_some()
+                            });
+                        if timing_ready {
+                            return;
+                        }
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for frame {frame}: {}",
+                    preview.debug_state()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+    // Pass 1: render and cache all frames with Auto Drop Frames ON.
+    for f in 0..frames {
+        poll_frame(&mut preview, f, true);
+    }
+    while preview.playback.cached_runs() != (frames as usize, 1) {
+        assert!(
+            Instant::now() < deadline,
+            "auto_drop_frames should still fill RAM cache, got {:?}",
+            preview.playback.cached_runs()
+        );
+        preview.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(preview.playback.ram_bytes() > 0);
+
+    // Wait briefly so async GPU timestamp readbacks settle for cached frames.
+    for _ in 0..10 {
+        preview.poll();
+        preview.sync_playback_timings(&h.resources, &path, true, true);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Pass 2 (all-green cached replay): moving playhead between cached frames 0
+    // and 1 must NOT re-render, yet must update both Frame Render Time and
+    // per-layer Render Time to each frame's own recorded cost.
+    let rendered_before = preview.playback.frames_rendered();
+
+    poll_frame(&mut preview, 0, true);
+    let (frame0_total, frame0_shape, frame0_solid) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 0 render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+            s.layer_times.get(&solid).copied().unwrap_or_default(),
+        )
+    };
+
+    // Verify `sync_timings` (simulating UI AsyncEval refresh on the next frame)
+    // preserves playback GPU/CPU render times instead of wiping them out.
+    preview.sync_timings(
+        &h.resources,
+        &path,
+        Duration::from_micros(5),
+        Some(&[(solid.clone(), Duration::from_micros(5))]),
+        true,
+    );
+    let solid_after_sync = h
+        .session()
+        .lock()
+        .layer_times
+        .get(&solid)
+        .copied()
+        .unwrap_or_default();
+    assert!(
+        solid_after_sync > Duration::from_micros(5),
+        "sync_timings must preserve GPU/CPU render time above 5us eval: before={frame0_solid:?}, after={solid_after_sync:?}"
+    );
+
+    poll_frame(&mut preview, 1, true);
+    let (frame1_total, frame1_shape, frame1_solid) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 1 render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+            s.layer_times.get(&solid).copied().unwrap_or_default(),
+        )
+    };
+
+    poll_frame(&mut preview, 0, true);
+    let (frame0_again_total, frame0_again_shape) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 0 replay render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+        )
+    };
+
+    eprintln!(
+        "e2e timings: f0 total={frame0_total:?} (shape={frame0_shape:?}, solid={frame0_solid:?}, after_sync={solid_after_sync:?}); f1 total={frame1_total:?} (shape={frame1_shape:?}, solid={frame1_solid:?})"
+    );
+    assert_eq!(
+        preview.playback.frames_rendered(),
+        rendered_before,
+        "replaying cached frames should not re-render"
+    );
+    assert!(
+        frame1_total > frame0_total,
+        "cached frame 1 ({frame1_total:?}) should report higher Frame Render Time than frame 0 ({frame0_total:?})"
+    );
+    assert!(
+        frame1_shape > frame0_shape,
+        "cached frame 1 shape layer ({frame1_shape:?}) should report higher Render Time than frame 0 ({frame0_shape:?})"
+    );
+    assert_eq!(frame0_again_total, frame0_total);
+    assert_eq!(frame0_again_shape, frame0_shape);
+    assert!(
+        frame1_total >= frame1_shape,
+        "Frame Render Time ({frame1_total:?}) should be at least the shape layer's Render Time ({frame1_shape:?})"
+    );
+}
