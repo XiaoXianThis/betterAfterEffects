@@ -929,6 +929,21 @@ impl FastEnv<'_, '_, '_> {
     fn note(&self, ct: Option<Time>) {
         note_read(|| ExprRead::attr(self.e.prim.clone(), &self.e.attr, ct));
     }
+
+    fn key_raw(&self, index: usize) -> Option<(Time, &Value)> {
+        self.note(None);
+        let c = self.e.base.curve()?;
+        let len = c.len();
+        if index == 0 || index > len {
+            return None;
+        }
+        let raw = if self.layer.timing.stretch < 0.0 {
+            len - index
+        } else {
+            index - 1
+        };
+        c.key(raw)
+    }
 }
 
 impl fast::Env for FastEnv<'_, '_, '_> {
@@ -947,24 +962,37 @@ impl fast::Env for FastEnv<'_, '_, '_> {
         (a.min(b), a.max(b))
     }
 
-    fn keys(&self) -> Vec<(f64, fast::Nums)> {
+    fn key_count(&self) -> usize {
         self.note(None);
-        self.e.base.curve().map_or_else(Vec::new, |c| {
-            let mut keys: Vec<_> = c
-                .keys()
-                .map(|(t, v)| {
-                    let mut v = nums(v);
-                    if self.flat {
-                        v.truncate(2);
-                    }
-                    (self.layer.timing.comp_time(t).as_seconds(), v)
-                })
-                .collect();
-            if self.layer.timing.stretch < 0.0 {
-                keys.reverse();
+        self.e.base.curve().map_or(0, |c| c.len())
+    }
+
+    fn key_time(&self, index: usize) -> Option<f64> {
+        let (t, _) = self.key_raw(index)?;
+        Some(self.layer.timing.comp_time(t).as_seconds())
+    }
+
+    fn key_value(&self, index: usize) -> Option<fast::KeyVal> {
+        let (_, v) = self.key_raw(index)?;
+        match v {
+            Value::TextDocument(doc) => Some(fast::KeyVal::Str(Arc::from(doc.text.as_str()))),
+            Value::String(s) => Some(fast::KeyVal::Str(Arc::from(s.as_str()))),
+            Value::Float(_)
+            | Value::Int(_)
+            | Value::Bool(_)
+            | Value::Time(_)
+            | Value::Vec2(_)
+            | Value::Vec3(_)
+            | Value::Color(_)
+            | Value::FloatList(_) => {
+                let mut v = nums(v);
+                if self.flat {
+                    v.truncate(2);
+                }
+                Some(fast::KeyVal::Nums(v))
             }
-            keys
-        })
+            _ => None,
+        }
     }
 
     fn pre_velocity(&self, t: f64) -> fast::Nums {

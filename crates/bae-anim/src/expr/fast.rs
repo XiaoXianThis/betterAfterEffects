@@ -967,8 +967,8 @@ pub(crate) enum V {
     Own,
     /// An effect of a layer: its prim path and whether it is a Layer Control.
     Effect(usize, usize, PrimPath, bool),
-    /// A keyframe of the property: time, value and 1-based index.
-    Key(f64, Nums, usize),
+    /// A keyframe of the property: comp time (seconds) and 1-based index.
+    Key(f64, usize),
     Shape(usize, usize, Arc<ShapeItem>),
     /// A shape group's transform (its group's path).
     ShapeTransform(usize, usize, PrimPath),
@@ -1023,6 +1023,12 @@ pub(crate) enum Out {
     Path(bae_model::BezierPath),
 }
 
+/// A keyframe's value as fast expressions see it.
+pub(crate) enum KeyVal {
+    Nums(Nums),
+    Str(Arc<str>),
+}
+
 /// What an expression reads, exactly as the JS host functions give it.
 pub(crate) trait Env {
     /// `time` (comp seconds).
@@ -1030,8 +1036,13 @@ pub(crate) trait Env {
     fn bounds(&self) -> (f64, f64);
     /// The pre-expression value at comp time `t` (seconds), as JS sees it.
     fn pre(&self, t: f64) -> Nums;
-    /// Keyframes: comp time (seconds) and value, in order.
-    fn keys(&self) -> Vec<(f64, Nums)>;
+    /// Number of keyframes on this property.
+    fn key_count(&self) -> usize;
+    /// Comp time (seconds) of keyframe `index` (1-based, in comp-time order).
+    fn key_time(&self, index: usize) -> Option<f64>;
+    /// Value of keyframe `index` (1-based, in comp-time order); `None` for
+    /// non-numeric/non-string values so JS handles them.
+    fn key_value(&self, index: usize) -> Option<KeyVal>;
     /// Pre-expression velocity at `t` (AE's forward difference).
     fn pre_velocity(&self, t: f64) -> Nums;
     /// The property's random seed (`wiggle`).
@@ -3935,10 +3946,10 @@ impl Run<'_> {
                         V::Marker(m, i)
                     }
                     _ => {
-                        let keys = env.keys();
-                        let i = nearest(&mut keys.iter().map(|k| k.0))?;
-                        let (time, value) = keys.into_iter().nth(i)?;
-                        V::Key(time, value, i + 1)
+                        let count = env.key_count();
+                        let i = nearest(&mut (1..=count).filter_map(|k| env.key_time(k)))?;
+                        let time = env.key_time(i + 1)?;
+                        V::Key(time, i + 1)
                     }
                 }
             }
@@ -3951,8 +3962,8 @@ impl Run<'_> {
                     return None;
                 }
                 let i = *n as usize;
-                let (t, value) = env.keys().into_iter().nth(i - 1)?;
-                V::Key(t, value, i)
+                let t = env.key_time(i)?;
+                V::Key(t, i)
             }
             (Method::Content, V::Layer(c, l)) => {
                 let item = env.content(c, l, None, self.which(args)?.as_ref())?;
@@ -4833,7 +4844,10 @@ impl Run<'_> {
         Some(match v {
             V::Prop(p) => self.read(&p, self.now)?,
             V::Own => self.own(self.now),
-            V::Key(_, value, _) => unwrap(value),
+            V::Key(_, i) => match self.env.key_value(i)? {
+                KeyVal::Nums(value) => unwrap(value),
+                KeyVal::Str(s) => V::S(s),
+            },
             V::Undef => return None,
             // Arithmetic and AE's functions read its elements as they are.
             V::List(l) => array_of(l.0.borrow().clone()),
@@ -6102,10 +6116,13 @@ impl Run<'_> {
                     _ => f.size?[1],
                 })
             }
-            (V::Own, Member::NumKeys) => V::N(env.keys().len() as f64),
-            (V::Key(t, _, _), Member::Time) => V::N(t),
-            (V::Key(_, value, _), Member::Value) => unwrap(value),
-            (V::Key(_, _, i), Member::Index) => V::N(i as f64),
+            (V::Own, Member::NumKeys) => V::N(env.key_count() as f64),
+            (V::Key(t, _), Member::Time) => V::N(t),
+            (V::Key(_, i), Member::Value) => match env.key_value(i)? {
+                KeyVal::Nums(value) => unwrap(value),
+                KeyVal::Str(s) => V::S(s),
+            },
+            (V::Key(_, i), Member::Index) => V::N(i as f64),
             (V::Prop(p), Member::Value) => self.read(&p, self.now)?,
             (V::S(_) | V::N(_), Member::Value) => return None,
             (V::Own, Member::Value) => self.own(self.now),
@@ -7194,30 +7211,33 @@ fn looped(env: &dyn Env, t: f64, out: bool, by_duration: bool, args: &[V]) -> Op
     } else {
         (n, None)
     };
-    let ks = env.keys();
+    if env.pre_text(t).is_some() {
+        return None;
+    }
+    let len = env.key_count();
     let pre = |t: f64| unwrap(env.pre(t));
-    if ks.len() < 2 {
+    if len < 2 {
         return Some(pre(t));
     }
-    let count = ks.len() as f64;
+    let count = len as f64;
     let pick = |k: f64| (k > 0.0 && k < count).then_some(k as usize);
     let (first, last);
     if out {
-        last = ks[ks.len() - 1].0;
+        last = env.key_time(len)?;
         first = match duration {
             Some(0.0) => env.bounds().0,
             Some(d) if d > 0.0 => last - d,
-            _ => ks[pick(num_keys).map_or(0, |k| ks.len() - 1 - k)].0,
+            _ => env.key_time(pick(num_keys).map_or(1, |k| len - k))?,
         };
         if t <= last {
             return Some(pre(t));
         }
     } else {
-        first = ks[0].0;
+        first = env.key_time(1)?;
         last = match duration {
             Some(0.0) => env.bounds().1,
             Some(d) if d > 0.0 => first + d,
-            _ => ks[pick(num_keys).unwrap_or(ks.len() - 1)].0,
+            _ => env.key_time(pick(num_keys).map_or(len, |k| k + 1))?,
         };
         if t >= first {
             return Some(pre(t));
