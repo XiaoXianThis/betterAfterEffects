@@ -1766,16 +1766,24 @@ impl Panel for CompositionViewer {
                 } else {
                     range
                 };
-                let (skip, repeat) = {
+                let (skip, repeat, auto_drop, cti_scrubbing) = {
                     let s = session.lock();
                     let options = s.preview_options();
-                    (options.skip, options.repeat)
+                    (
+                        options.skip,
+                        options.repeat,
+                        options.auto_drop_frames,
+                        s.cti_scrubbing,
+                    )
                 };
                 let looping = playback.is_some() && caching.is_none() && repeat;
                 let mut shown_now = false;
                 let per_refresh = playback.as_ref().filter(|_| skip == 0);
                 let per_refresh = per_refresh.map_or(1, |pb| pb.frames_per_refresh());
                 gpu.playback.set_per_refresh(per_refresh);
+                gpu.playback
+                    .set_auto_drop_frames(auto_drop && playback.is_some() && caching.is_none());
+                gpu.playback.set_scrubbing(cti_scrubbing);
                 if let Some((image, actual, errors)) = gpu.playback.poll(
                     cx.stage,
                     cx.resources,
@@ -2137,6 +2145,7 @@ impl Panel for CompositionViewer {
             select_tool::center_anchors(cx, &session, &info, &comp);
         }
 
+        let cti_scrubbing = session.lock().cti_scrubbing;
         if let Some(g) = self.gpu.as_mut() {
             g.display = self.display.render();
             g.roi = self.display.roi();
@@ -2145,6 +2154,7 @@ impl Panel for CompositionViewer {
             g.never_waits = true;
             // Edits render on the live thread, never on this one.
             g.live_edit = editing.then(|| ui.input(|i| !i.raw.events.is_empty()));
+            g.scrubbing = cti_scrubbing;
             g.edit_overrides = if follow { edits } else { Vec::new() };
         }
         // Display colour management for every preview (stills, playback,
@@ -2155,11 +2165,11 @@ impl Panel for CompositionViewer {
             options.display_color_management,
             options.simulate_output,
         );
-        // Live edits, other 3D views than the active camera, the Render Time
-        // column while paused (triggers an immediate timed render even for
-        // frames already in RAM cache), Show Channel / Exposure and a region
-        // of interest render here; playback stays on the background renderer
-        // and reports per-layer timings from there. Wireframe draws no picture.
+        // Live edits, other 3D views than the active camera, Show Channel /
+        // Exposure and a region of interest render here (routing through the
+        // background live thread while dragging or scrubbing); otherwise
+        // frames (including the Render Time column) come from the background
+        // playback worker so scrubbing and clicking never block the UI thread.
         let (histogram_wanted, histogram_stamp) = {
             let s = session.lock();
             (
@@ -2173,7 +2183,6 @@ impl Panel for CompositionViewer {
         let histogram_now = histogram_wanted.map(|effect| (effect, comp.time, cx.stage.revision()));
         let direct = editing
             || view_camera.is_some()
-            || (measure && playback.is_none())
             || self.display.render() != bae_render::Display::default()
             || self.display.roi().is_some();
         // Frames that stopped following one another (playback through this

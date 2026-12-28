@@ -315,6 +315,7 @@ pub struct GpuContext {
     uncaptured_errors: Arc<AtomicU64>,
     later_writes: Arc<crate::LaterWrites>,
     uniforms: Arc<crate::Uniforms>,
+    frame_clock_stamp: std::sync::OnceLock<crate::timer::FrameClockStamp>,
 }
 
 impl fmt::Debug for GpuContext {
@@ -628,7 +629,13 @@ impl GpuContext {
             uncaptured_errors,
             later_writes,
             uniforms,
+            frame_clock_stamp: std::sync::OnceLock::new(),
         }))
+    }
+
+    pub(crate) fn frame_clock_stamp(&self) -> &crate::timer::FrameClockStamp {
+        self.frame_clock_stamp
+            .get_or_init(|| crate::timer::FrameClockStamp::new(&self.device))
     }
 
     /// Small buffer writes collected for the next submission.

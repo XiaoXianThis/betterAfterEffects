@@ -328,6 +328,7 @@ impl Evaluate {
                 reads
             },
             eval_time,
+            plan_time: Duration::ZERO,
             eval_layer_times,
         })
     }
@@ -352,10 +353,11 @@ impl Evaluate {
     /// `soon`: [`Demand::soon`] of the frame.
     fn plan(
         &mut self,
-        job: Job,
+        mut job: Job,
         disk: Option<&DiskFrames>,
         soon: Vec<Time>,
     ) -> Result<Planned, String> {
+        let started = Instant::now();
         let engine = &mut self.engine;
         engine.soon = soon;
         // The disk cache keeps 8-bit frames only.
@@ -370,6 +372,7 @@ impl Evaluate {
                 .plan(&job.stage, &job.rc, job.scene.key.resolution, job.stride)
                 .map_err(|e| e.to_string())?
         };
+        job.plan_time = started.elapsed();
         Ok(Planned {
             job,
             graph,
@@ -656,12 +659,21 @@ fn run_lane(
             } => (version, epoch, time, stride, urgent, result),
         };
         bae_gpu::warm_up::raise_priority(urgent);
+        let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
         let wanted = || {
             let state = shared.state.lock().unwrap();
-            !state.shutdown && state.epoch == epoch
+            !state.shutdown
+                && state.epoch == epoch
+                && !(auto_drop && state.queued.len() > 1 && state.stale_for_realtime(time))
         };
         let started = Instant::now();
-        if wanted() {
+        if !wanted() {
+            let mut state = shared.state.lock().unwrap();
+            if state.epoch == epoch && auto_drop && state.stale_for_realtime(time) {
+                state.queued.retain(|t| *t != time);
+                shared.changed.notify_all();
+            }
+        } else {
             #[cfg(test)]
             {
                 shared.prepared.fetch_add(1, Ordering::Relaxed);
@@ -681,33 +693,43 @@ fn run_lane(
             let measure = shared
                 .measure_layer_times
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let prepared = local
-                .frame(version, epoch, time, stride, measure)
-                .and_then(|job| {
-                    // Superseded meanwhile: no graph for it.
-                    let soon = soon.clone();
-                    wanted().then(|| local.plan(job, disk, soon)).transpose()
-                });
+            let (prepared, cancelled) = bae_anim::with_cancel(&shared.live_epoch, epoch, || {
+                local
+                    .frame(version, epoch, time, stride, measure)
+                    .and_then(|job| {
+                        // Superseded meanwhile: no graph for it.
+                        let soon = soon.clone();
+                        wanted().then(|| local.plan(job, disk, soon)).transpose()
+                    })
+            });
             knows.store(comp, Ordering::Relaxed);
-            match prepared {
-                Ok(Some(planned)) => {
-                    if let Some((busy, passed)) = local.share {
+            if !cancelled {
+                match prepared {
+                    Ok(Some(planned)) => {
+                        if let Some((busy, passed)) = local.share {
+                            let mut state = shared.state.lock().unwrap();
+                            state.worked.push((busy, passed));
+                            if knew {
+                                state.work = Some((comp, started.elapsed()));
+                            }
+                        }
+                        tracing::debug!(
+                            "playback: {:.3} s prepared in {:.0} ms",
+                            time.as_seconds(),
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                        let _ = result.send(planned);
+                        local.look_ahead(&stage, time, &soon, shared);
+                    }
+                    Ok(None) => {
                         let mut state = shared.state.lock().unwrap();
-                        state.worked.push((busy, passed));
-                        if knew {
-                            state.work = Some((comp, started.elapsed()));
+                        if state.epoch == epoch && auto_drop && state.stale_for_realtime(time) {
+                            state.queued.retain(|t| *t != time);
+                            shared.changed.notify_all();
                         }
                     }
-                    tracing::debug!(
-                        "playback: {:.3} s prepared in {:.0} ms",
-                        time.as_seconds(),
-                        started.elapsed().as_secs_f64() * 1e3
-                    );
-                    let _ = result.send(planned);
-                    local.look_ahead(&stage, time, &soon, shared);
+                    Err(error) => failed(shared, epoch, &scene, time, &error),
                 }
-                Ok(None) => {}
-                Err(error) => failed(shared, epoch, &scene, time, &error),
             }
         }
         load.fetch_sub(1, Ordering::Relaxed);
@@ -791,7 +813,10 @@ pub(super) fn worker(
                 });
                 state.ahead = ahead.iter().map(|c| c.time).collect();
                 let urgent = state.demand.as_ref().is_some_and(|d| d.idle.is_none());
-                match state.next_frame() {
+                let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
+                let scrubbing = shared.scrubbing.load(Ordering::Relaxed);
+                let last_cost = Duration::from_nanos(shared.last_cost_ns.load(Ordering::Relaxed));
+                match state.next_frame(auto_drop, scrubbing, last_cost) {
                     Work::Render(scene, time, stride) => {
                         state.queued.push(time);
                         let cached = state.cache.ram.get(&scene.key.frame(time)).cloned();

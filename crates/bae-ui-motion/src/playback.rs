@@ -817,11 +817,55 @@ impl Mailbox {
     }
 
     /// Whatever is on its way is not wanted any more.
-    fn start_over(&mut self) {
+    fn start_over(&mut self, live_epoch: &std::sync::atomic::AtomicU64) {
         self.epoch += 1;
+        live_epoch.store(self.epoch, std::sync::atomic::Ordering::Relaxed);
         self.done = None;
         self.scrub_from = self.epoch;
         self.late = None;
+    }
+
+    fn bump_epoch(&mut self, live_epoch: &std::sync::atomic::AtomicU64) {
+        self.epoch += 1;
+        live_epoch.store(self.epoch, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Under Auto Drop Frames, whether `time` has already fallen behind the
+    /// live playhead `d.at` during real-time playback.
+    fn stale_for_realtime(&self, time: Time) -> bool {
+        let Some(d) = &self.demand else {
+            return false;
+        };
+        if d.stands_still() {
+            return false;
+        }
+        let frames = d.rate.time_to_frame(d.range.duration()).max(1);
+        let until = d.until(time);
+        if d.looping {
+            until > frames / 2
+        } else {
+            until < 0
+        }
+    }
+
+    /// Under Auto Drop Frames, whether rendering is currently slower than the
+    /// requested playback rate so queuing multiple future frames ahead only
+    /// produces obsolete work.
+    fn falling_behind(&self, last_cost: Duration) -> bool {
+        let Some(d) = &self.demand else {
+            return false;
+        };
+        if d.stands_still() {
+            return false;
+        }
+        let effective = match self.pace {
+            Some(pace) => pace.max(last_cost),
+            None if !last_cost.is_zero() => last_cost,
+            None => return false,
+        };
+        let stride = f64::from(d.skip) + 1.0;
+        let budget = Duration::from_secs_f64(stride / d.preview_fps.max(1.0));
+        effective > budget.mul_f64(1.15)
     }
 
     /// The playhead was dragged on while a frame of `epoch` was drawn. It
@@ -874,22 +918,32 @@ impl Mailbox {
 
     /// The next frame to draw, in the order they are played; with [`DEPTH`]
     /// of them on their way, the next to prepare for later.
-    fn next_frame(&mut self) -> Work {
+    fn next_frame(&mut self, auto_drop: bool, scrubbing: bool, last_cost: Duration) -> Work {
+        let low_latency = scrubbing || (auto_drop && self.falling_behind(last_cost));
+        if low_latency {
+            return if self.queued.is_empty() {
+                self.next_wanted(false, true)
+            } else {
+                Work::Wait
+            };
+        }
         if self.queued.len() < DEPTH {
-            return self.next_wanted(false);
+            return self.next_wanted(false, false);
         }
         if self.lanes < 2 || self.ahead.len() >= self.lanes {
             return Work::Wait;
         }
-        match self.next_wanted(true) {
+        match self.next_wanted(true, false) {
             Work::Render(scene, time, stride) => Work::Prepare(scene, time, stride),
             work => work,
         }
     }
 
     /// The next frame that is not at hand nor drawn; `beyond` those being
-    /// prepared.
-    fn next_wanted(&mut self, beyond: bool) -> Work {
+    /// prepared. When `display_only` is true (scrubbing or falling behind under
+    /// Auto Drop Frames), skip background RAM/idle pre-caching so every cycle
+    /// serves the live playhead frame.
+    fn next_wanted(&mut self, beyond: bool, display_only: bool) -> Work {
         let Some(d) = self.demand.as_ref() else {
             return Work::Wait;
         };
@@ -929,6 +983,9 @@ impl Mailbox {
             && !self.failed.contains(&time)
         {
             return Work::Render(d.scene.clone(), time, 1);
+        }
+        if display_only {
+            return Work::Wait;
         }
         let Some(plan) = d.idle else {
             return self.next_missing(false);
@@ -1158,6 +1215,16 @@ struct Shared {
     test_memory: Mutex<Option<SimulatedMemory>>,
     /// Each rendered frame's render time, GPU included.
     cost: crate::frame_cost::FrameCost,
+    /// Mirrors `Mailbox::epoch` for lock-free cooperative expression cancellation
+    /// (`bae_anim::with_cancel`) inside playback evaluation lanes.
+    live_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Most recent completed frame's total cost (eval + plan + cpu + gpu) in ns,
+    /// used lock-free by `falling_behind()`.
+    last_cost_ns: std::sync::atomic::AtomicU64,
+    /// Whether Preview ▸ Auto Drop Frames is active for real-time playback.
+    auto_drop_frames: std::sync::atomic::AtomicBool,
+    /// Whether the user is actively scrubbing the timeline playhead.
+    scrubbing: std::sync::atomic::AtomicBool,
     /// Whether the Timeline's Render Time column is currently visible.
     measure_layer_times: std::sync::atomic::AtomicBool,
     /// Newest per-layer render times `(comp, eval + cpu + gpu)` measured on
@@ -1185,11 +1252,45 @@ impl PlaybackPreview {
         &self.shared.cost
     }
 
-    /// Enables or disables per-layer Render Time measurement on playback frames.
-    pub(super) fn set_measure_layer_times(&self, on: bool) {
+    /// Enables or disables real-time stale-frame skipping (Auto Drop Frames).
+    pub(super) fn set_auto_drop_frames(&self, on: bool) {
         self.shared
-            .measure_layer_times
+            .auto_drop_frames
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Marks whether the user is actively dragging the timeline playhead.
+    pub(super) fn set_scrubbing(&self, on: bool) {
+        self.shared
+            .scrubbing
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Enables or disables per-layer Render Time measurement on playback frames.
+    /// When toggled on while parked on an already-cached frame, evicts that
+    /// frame once so the background worker renders and measures it without
+    /// blocking the UI thread.
+    pub(super) fn set_measure_layer_times(&self, on: bool) {
+        let was = self
+            .shared
+            .measure_layer_times
+            .swap(on, std::sync::atomic::Ordering::Relaxed);
+        if on && !was {
+            let mut state = self.shared.state.lock().unwrap();
+            let target = state
+                .demand
+                .as_ref()
+                .map(|d| (d.scene.key.frame(d.at), d.at));
+            if let Some((key, at)) = target {
+                let had = state.cache.frames.contains(&key) || state.cache.ram.contains(&key);
+                if had {
+                    state.cache.frames.remove(&key);
+                    state.cache.ram.remove(&key);
+                    state.ready.retain(|s| s.time != at);
+                    self.shared.changed.notify_all();
+                }
+            }
+        }
     }
 
     /// Takes the newest per-layer render times `(comp, eval + cpu + gpu)`
@@ -1585,7 +1686,7 @@ impl PlaybackPreview {
     pub(super) fn stop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
         if state.demand.take().is_some() {
-            state.start_over();
+            state.start_over(&self.shared.live_epoch);
             state.ready.clear();
             state.queued.clear();
             state.failed.clear();
@@ -1790,7 +1891,7 @@ impl PlaybackPreview {
                     .as_ref()
                     .map_or_else(|| "started".to_owned(), |d| key.changes_from(&d.scene.key))
             );
-            state.start_over();
+            state.start_over(&self.shared.live_epoch);
             state.queued.clear();
             state.ready.clear();
             state.failed.clear();
@@ -1910,9 +2011,9 @@ impl PlaybackPreview {
                 d.idle = None;
                 d.idle_index = 0;
                 if scrubbed {
-                    state.epoch += 1;
+                    state.bump_epoch(&self.shared.live_epoch);
                 } else {
-                    state.start_over();
+                    state.start_over(&self.shared.live_epoch);
                 }
                 state.queued.clear();
                 state
@@ -2032,7 +2133,7 @@ impl PlaybackPreview {
         let mut state = self.shared.state.lock().unwrap();
         state.queued.is_empty()
             && state.uploading.is_empty()
-            && matches!(state.next_wanted(false), Work::Wait)
+            && matches!(state.next_wanted(false, false), Work::Wait)
     }
 
     /// The frames asked for now.
@@ -2098,6 +2199,7 @@ struct Job {
     errors: Vec<AttrError>,
     reads: FrameReads,
     eval_time: Duration,
+    plan_time: Duration,
     eval_layer_times: Vec<(PrimPath, Duration)>,
 }
 
@@ -2339,13 +2441,27 @@ fn render_worker(
         else {
             continue;
         };
-        // Superseded by a seek, an edit or a stop while it waited.
-        if shared.state.lock().unwrap().epoch != job.epoch {
-            tracing::debug!(
-                "playback: {:.3} s dropped unrendered",
-                job.time.as_seconds()
-            );
-            continue;
+        // Superseded by a seek, an edit or a stop while it waited, or behind
+        // the live playhead under Auto Drop Frames when newer work is queued.
+        let auto_drop = shared
+            .auto_drop_frames
+            .load(std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut state = shared.state.lock().unwrap();
+            let superseded = state.epoch != job.epoch;
+            let stale_drop =
+                auto_drop && state.queued.len() > 1 && state.stale_for_realtime(job.time);
+            if superseded || stale_drop {
+                if stale_drop {
+                    state.queued.retain(|t| *t != job.time);
+                    shared.changed.notify_all();
+                }
+                tracing::debug!(
+                    "playback: {:.3} s dropped unrendered",
+                    job.time.as_seconds()
+                );
+                continue;
+            }
         }
         let generations = (
             job.scene.key.sources,
@@ -2658,21 +2774,49 @@ fn render_worker(
                 let cost = Arc::new(std::sync::OnceLock::new());
                 let (report, resolution) = (shared.cost.clone(), scene.key.resolution);
                 let eval_time = job.eval_time;
+                let plan_time = job.plan_time;
                 let timed = clock.is_some() || same.is_some();
                 if let Some(clock) = clock {
-                    let (cost, report) = (cost.clone(), report.clone());
-                    let cpu = started.elapsed();
-                    clock.stop(&gpu, move |gpu_time| {
+                    let (cost, report, shared_cost) =
+                        (cost.clone(), report.clone(), shared.clone());
+                    let cpu = plan_time + started.elapsed();
+                    clock.stop_after(&gpu, Some(&slot.texture), move |gpu_time| {
                         let took = cpu + gpu_time;
                         let _ = cost.set(took);
                         report.record_with_eval(resolution, took, eval_time);
+                        shared_cost.last_cost_ns.store(
+                            (eval_time + took).as_nanos().min(u64::MAX as u128) as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         bae_gpu::warm_up::request_redraw();
                     });
                 }
+                let scrubbing = shared.scrubbing.load(std::sync::atomic::Ordering::Relaxed);
+                let last_cost = Duration::from_nanos(
+                    shared
+                        .last_cost_ns
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+                let capture = {
+                    let state = shared.state.lock().unwrap();
+                    let low_latency = scrubbing || (auto_drop && state.falling_behind(last_cost));
+                    !low_latency
+                        && state.epoch == epoch
+                        && !state.shutdown
+                        && slot.bytes <= state.cache.ram.capacity()
+                };
+                let direct_deliver = !capture && store.is_none() && same.is_none();
                 {
                     let (cost, last_done) = (cost.clone(), last_done.clone());
                     let (shared, slot) = (shared.clone(), slot.clone());
                     let (scene, deps, reads) = (scene.clone(), deps.clone(), reads.clone());
+                    let (d_shared, d_scene, d_slot, d_deps, d_reads) = (
+                        shared.clone(),
+                        scene.clone(),
+                        slot.clone(),
+                        deps.clone(),
+                        reads.clone(),
+                    );
                     let eager = {
                         let state = shared.state.lock().unwrap();
                         state.epoch == epoch
@@ -2723,30 +2867,35 @@ fn render_worker(
                     } else {
                         Some(publish_frame)
                     };
+                    let shared_cost = d_shared.clone();
                     gpu.queue().on_submitted_work_done(move || {
                         // Without GPU timestamps: from the later of the
                         // render's start and the previous completion.
                         let now = Instant::now();
                         let mut last = last_done.lock().unwrap();
-                        let took = now - started.max(*last);
+                        let took = plan_time + (now - started.max(*last));
                         *last = now;
                         drop(last);
                         if !timed {
                             let _ = cost.set(took);
                             report.record_with_eval(resolution, took, eval_time);
+                            shared_cost.last_cost_ns.store(
+                                (eval_time + took).as_nanos().min(u64::MAX as u128) as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             bae_gpu::warm_up::request_redraw();
                         }
                         if let Some(publish_frame) = on_complete {
                             publish_frame();
                         }
+                        if direct_deliver {
+                            deliver(&d_shared, epoch, &d_scene, d_slot, d_deps, d_reads, None);
+                        }
                     });
                 }
-                let capture = {
-                    let state = shared.state.lock().unwrap();
-                    state.epoch == epoch
-                        && !state.shutdown
-                        && slot.bytes <= state.cache.ram.capacity()
-                };
+                if direct_deliver {
+                    continue;
+                }
                 let (copy, ram) = match same {
                     Some((_, ram)) => (Copy::Same, ram),
                     None => {
@@ -4059,5 +4208,80 @@ mod tests {
         assert!(fresh.take().is_none(), "still drawn");
         std::thread::sleep(REUSE_AFTER);
         assert!(fresh.take().is_some());
+    }
+
+    #[test]
+    fn auto_drop_frames_caps_queue_and_detects_stale_frames() {
+        let rate = FrameRate::FPS_30;
+        let path = PrimPath::new("/comps/c").unwrap();
+        let stage = Stage::new();
+        let key = SceneKey {
+            revision: 1,
+            files: 0,
+            path,
+            resolution: [1, 1],
+            display: 0,
+            scope_source: false,
+            sources: None,
+            effects: None,
+            float: false,
+        };
+        let scene = Arc::new(Scene {
+            reads: Default::default(),
+            key,
+            files: Arc::default(),
+            snapshot: PreviewSnapshot::take(&stage),
+            sources: None,
+            effects: None,
+        });
+        let f = |n: i64| rate.frame_to_time(n);
+        let demand = Demand {
+            preview_fps: 30.0,
+            scene,
+            at: f(10),
+            times: vec![f(10), f(11), f(12)],
+            display_times: 3,
+            present_on_submit: false,
+            fill_index: 0,
+            passed: None,
+            settled: false,
+            idle: None,
+            idle_index: 0,
+            idle_allowance: 0,
+            range: TimeRange::new(f(0), f(60)),
+            looping: true,
+            reverse: false,
+            skip: 0,
+            rate,
+            repaint: egui::Context::default(),
+        };
+        let mut mailbox = Mailbox {
+            demand: Some(demand),
+            ..Mailbox::default()
+        };
+        // Frames behind playhead (f(10)) are stale; frames at or just ahead are fresh.
+        assert!(mailbox.stale_for_realtime(f(5)));
+        assert!(mailbox.stale_for_realtime(f(9)));
+        assert!(!mailbox.stale_for_realtime(f(10)));
+        assert!(!mailbox.stale_for_realtime(f(11)));
+        // Fast rendering (10 ms < 33.3 ms budget) is not falling behind.
+        assert!(!mailbox.falling_behind(Duration::from_millis(10)));
+        // Slow rendering (80 ms > 33.3 ms budget) triggers low-latency depth-1 queueing.
+        assert!(mailbox.falling_behind(Duration::from_millis(80)));
+        mailbox.queued.push(f(10));
+        assert!(matches!(
+            mailbox.next_frame(true, false, Duration::from_millis(80)),
+            Work::Wait
+        ));
+        // Normal fast playback still pipelines up to DEPTH.
+        assert!(matches!(
+            mailbox.next_frame(true, false, Duration::from_millis(10)),
+            Work::Render(_, t, _) if t == f(11)
+        ));
+        // Scrubbing always caps in-flight work to 1 frame even when fast.
+        assert!(matches!(
+            mailbox.next_frame(false, true, Duration::from_millis(5)),
+            Work::Wait
+        ));
     }
 }

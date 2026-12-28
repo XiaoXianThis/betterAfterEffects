@@ -33,10 +33,10 @@ use bae_motion::query;
 use crate::preview_snapshot::PreviewSnapshot;
 
 /// Maximum time the UI thread waits inline for a fast comp evaluation.
-const FAST_WAIT: Duration = Duration::from_millis(3);
+const FAST_WAIT: Duration = Duration::from_millis(2);
 /// Once a comp evaluation takes longer than this, subsequent UI requests do not
 /// block inline at all (0 ms wait) until evaluation becomes fast again.
-const SLOW_THRESHOLD: Duration = Duration::from_millis(8);
+const SLOW_THRESHOLD: Duration = Duration::from_millis(4);
 /// Bound watched auxiliary attributes per comp so memory cannot grow unbounded.
 const MAX_WATCHED_ATTRS: usize = 256;
 

@@ -248,15 +248,147 @@ impl GpuTimer {
     }
 }
 
+/// Sanity cap on a single frame's GPU timestamp duration (guards against driver/wraparound glitches).
+const MAX_FRAME_NANOS: f64 = 60.0e9;
+
+/// Reusable compute-stamp + hazard-guard resources cached once per [`GpuContext`]
+/// for pass-boundary devices without `TIMESTAMP_QUERY_INSIDE_ENCODERS` (Metal).
+pub(crate) struct FrameClockStamp {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    guard: wgpu::Buffer,
+    guard_dst: wgpu::Buffer,
+}
+
+impl FrameClockStamp {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let guard = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bae.frame-clock.guard"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let guard_dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bae.frame-clock.guard_dst"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bae.frame-clock.stamp"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bae.frame-clock.stamp"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: guard.as_entire_binding(),
+            }],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bae.frame-clock.stamp"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> guard: array<u32>;\n\
+                 @compute @workgroup_size(1) fn stamp() { guard[0] = guard[0] + 1u; }"
+                    .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bae.frame-clock.stamp"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bae.frame-clock.stamp"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("stamp"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group,
+            guard,
+            guard_dst,
+        }
+    }
+
+    fn depend_on_texture(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || texture.dimension() != wgpu::TextureDimension::D2
+            || texture.sample_count() != 1
+            || texture.format().block_dimensions() != (1, 1)
+            || texture.width() == 0
+            || texture.height() == 0
+        {
+            return;
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.guard,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    fn stamp(&self, encoder: &mut wgpu::CommandEncoder, queries: &wgpu::QuerySet, index: u32) {
+        let writes = wgpu::ComputePassTimestampWrites {
+            query_set: queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(index),
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bae.frame-clock"),
+            timestamp_writes: Some(writes),
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    fn barrier_before_resolve(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_buffer_to_buffer(&self.guard, 0, &self.guard_dst, 0, 4);
+    }
+}
+
 /// The GPU time of a stretch of submissions on the queue, read without
 /// waiting: [`Self::start`] submits a pass that stamps the time before them,
-/// [`Self::stop`] one that stamps it after and hands the difference to a
-/// callback once the GPU has finished. Unlike timing on the CPU it does not
-/// count the time the work waited in the queue, nor how late the completion
-/// was noticed.
+/// [`Self::stop`] (or [`Self::stop_after`]) one that stamps it after and hands
+/// the difference to a callback once the GPU has finished. Unlike timing on the
+/// CPU it does not count the time the work waited in the queue, nor how late
+/// the completion was noticed.
 pub struct FrameClock {
     queries: wgpu::QuerySet,
     period_ns: f64,
+    inside_encoders: bool,
 }
 
 impl FrameClock {
@@ -265,21 +397,43 @@ impl FrameClock {
         if !ctx.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
+        let inside_encoders = ctx
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let queries = ctx.device().create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("bae.frame-clock"),
             ty: wgpu::QueryType::Timestamp,
             count: 2,
         });
-        Self::stamp(ctx, &queries, 0, None);
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        if inside_encoders {
+            encoder.write_timestamp(&queries, 0);
+        } else {
+            ctx.frame_clock_stamp().stamp(&mut encoder, &queries, 0);
+        }
+        ctx.queue().submit([encoder.finish()]);
         Some(Self {
             queries,
             period_ns: f64::from(ctx.queue().get_timestamp_period()),
+            inside_encoders,
         })
     }
 
     /// Stamps the end and calls `done` with the GPU time in between when the
     /// stamps are read back (a later device poll).
     pub fn stop(self, ctx: &GpuContext, done: impl FnOnce(Duration) + Send + 'static) {
+        self.stop_after(ctx, None, done);
+    }
+
+    /// Like [`Self::stop`], additionally ordering the end stamp after all GPU
+    /// writes to `texture` so pass-boundary GPUs (Apple Silicon Metal) cannot
+    /// schedule the end compute pass concurrently with the frame's render pass.
+    pub fn stop_after(
+        self,
+        ctx: &GpuContext,
+        texture: Option<&wgpu::Texture>,
+        done: impl FnOnce(Duration) + Send + 'static,
+    ) {
         let device = ctx.device();
         let size = 2 * wgpu::QUERY_SIZE as u64;
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
@@ -294,12 +448,39 @@ impl FrameClock {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        Self::stamp(ctx, &self.queries, 1, Some((&resolve, &read)));
+        if self.inside_encoders {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.write_timestamp(&self.queries, 1);
+            encoder.resolve_query_set(&self.queries, 0..2, &resolve, 0);
+            encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, size);
+            ctx.queue().submit([encoder.finish()]);
+        } else {
+            let stamper = ctx.frame_clock_stamp();
+            let mut stamp_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bae.frame-clock.stop"),
+                });
+            if let Some(tex) = texture {
+                stamper.depend_on_texture(&mut stamp_encoder, tex);
+            }
+            stamper.stamp(&mut stamp_encoder, &self.queries, 1);
+            // Submit `resolve_query_set` in a separate command buffer so Metal's
+            // `resolveCounters` never races with the stamp pass's counter write.
+            let mut resolve_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bae.frame-clock.resolve"),
+                });
+            stamper.barrier_before_resolve(&mut resolve_encoder);
+            resolve_encoder.resolve_query_set(&self.queries, 0..2, &resolve, 0);
+            resolve_encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, size);
+            ctx.queue()
+                .submit([stamp_encoder.finish(), resolve_encoder.finish()]);
+        }
         let period = self.period_ns;
         let buffer = read.clone();
         read.slice(..)
             .map_async(wgpu::MapMode::Read, move |mapped| {
-                // Unreadable stamps (a lost device) count as no time.
+                // Unreadable or invalid stamps (lost device / driver glitch) count as zero.
                 let ns = mapped
                     .ok()
                     .and_then(|()| {
@@ -311,35 +492,19 @@ impl FrameClock {
                             [word(0), word(1)]
                         };
                         buffer.unmap();
-                        Some(stamps[1].saturating_sub(stamps[0]) as f64 * period)
+                        let (start, end) = (stamps[0], stamps[1]);
+                        if start == u64::MAX || end == u64::MAX || end <= start {
+                            return Some(0.0);
+                        }
+                        let ns = (end - start) as f64 * period;
+                        Some(if ns.is_finite() && ns <= MAX_FRAME_NANOS {
+                            ns
+                        } else {
+                            0.0
+                        })
                     })
                     .unwrap_or(0.0);
                 done(Duration::from_nanos(ns as u64));
             });
-    }
-
-    /// Submits an empty compute pass that stamps query `index` (at its end
-    /// for the stop stamp), then resolves both stamps into `read`.
-    fn stamp(
-        ctx: &GpuContext,
-        queries: &wgpu::QuerySet,
-        index: u32,
-        read: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
-    ) {
-        let mut encoder = ctx.device().create_command_encoder(&Default::default());
-        let writes = wgpu::ComputePassTimestampWrites {
-            query_set: queries,
-            beginning_of_pass_write_index: (index == 0).then_some(0),
-            end_of_pass_write_index: (index == 1).then_some(1),
-        };
-        drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("bae.frame-clock"),
-            timestamp_writes: Some(writes),
-        }));
-        if let Some((resolve, read)) = read {
-            encoder.resolve_query_set(queries, 0..2, resolve, 0);
-            encoder.copy_buffer_to_buffer(resolve, 0, read, 0, resolve.size());
-        }
-        ctx.queue().submit([encoder.finish()]);
     }
 }

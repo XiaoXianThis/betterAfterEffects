@@ -623,6 +623,9 @@ pub(crate) struct GpuPreview {
     /// had input, so the edit may have changed. Set before each
     /// [`Self::frame`].
     pub live_edit: Option<bool>,
+    /// The user is dragging the timeline playhead: never block the UI thread
+    /// with a synchronous render; route direct frames through [`Self::live`].
+    pub scrubbing: bool,
     /// The values a drag in the viewer has reached, when the comp shown was
     /// evaluated with them ([`crate::viewer`]): samples of other times are,
     /// too. Set before each [`Self::frame`].
@@ -752,6 +755,7 @@ impl GpuPreview {
             live_sent: None,
             alone: None,
             live_edit: None,
+            scrubbing: false,
             edit_overrides: Vec::new(),
             live_texture: None,
             live_generation: 0,
@@ -1034,8 +1038,8 @@ impl GpuPreview {
         let wait = self.is_heavy(path)
             || self.comp_may_wait(resources, stage, path)
             || (self.never_waits && self.samples.has_requests());
-        let live =
-            (!overrides.is_empty() || live_edit.is_some() || wait).then(|| overrides.clone());
+        let live = (!overrides.is_empty() || live_edit.is_some() || self.scrubbing || wait)
+            .then(|| overrides.clone());
         self.engine.anim.set_overrides(overrides);
         if self.changes.sync(stage, |event| match event {
             Some(event) => bae_render::CompEvaluator::invalidate(&mut self.engine.anim, event),
