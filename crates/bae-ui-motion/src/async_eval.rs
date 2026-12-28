@@ -32,11 +32,16 @@ use bae_motion::query;
 
 use crate::preview_snapshot::PreviewSnapshot;
 
-/// Maximum time the UI thread waits inline for a fast comp evaluation.
+/// Maximum total time the UI thread waits inline per UI frame across all
+/// panels for fast comp/attribute evaluations.
 const FAST_WAIT: Duration = Duration::from_millis(2);
 /// Once a comp evaluation takes longer than this, subsequent UI requests do not
 /// block inline at all (0 ms wait) until evaluation becomes fast again.
 const SLOW_THRESHOLD: Duration = Duration::from_millis(4);
+/// Minimum interval between background UI overlay/value evaluations while the
+/// user is actively dragging the CTI (avoids duplicating PlaybackWorker CPU
+/// load on heavy expression comps; flushes immediately on pointer release).
+const SCRUB_MIN_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound watched auxiliary attributes per comp so memory cannot grow unbounded.
 const MAX_WATCHED_ATTRS: usize = 256;
 
@@ -77,6 +82,10 @@ struct State {
     last_attrs: HashMap<(PrimPath, String), Value>,
     watched_attrs: HashMap<PrimPath, HashSet<(PrimPath, String)>>,
     last_duration: Duration,
+    scrubbing: bool,
+    last_scrub_enqueue: Option<Instant>,
+    wait_frame: Option<u64>,
+    wait_spent: Duration,
     worker_started: bool,
     shutdown: bool,
 }
@@ -117,6 +126,20 @@ impl Default for AsyncEval {
 }
 
 impl AsyncEval {
+    /// Marks whether the user is actively dragging the timeline playhead.
+    /// While scrubbing, inline waiting is disabled and background overlay
+    /// re-evaluation is throttled to avoid duplicating `PlaybackWorker` work;
+    /// releasing the drag immediately clears the throttle.
+    pub(crate) fn set_scrubbing(&self, scrubbing: bool) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.scrubbing != scrubbing {
+            state.scrubbing = scrubbing;
+            if !scrubbing {
+                state.last_scrub_enqueue = None;
+            }
+        }
+    }
+
     /// Whether `attr` on `path` currently has an active (enabled, non-empty)
     /// expression in `stage`.
     pub(crate) fn has_active_expression(stage: &Stage, path: &PrimPath, attr: &str) -> bool {
@@ -169,23 +192,26 @@ impl AsyncEval {
         }
         let already_queued = state.pending.as_ref().is_some_and(|r| r.key == key)
             || (state.pending.is_none() && state.in_flight.as_ref() == Some(&key));
-        let wait_budget = if state.last_duration <= SLOW_THRESHOLD {
-            FAST_WAIT
-        } else {
-            Duration::ZERO
-        };
+        let wait_budget = inline_wait_budget(&mut state, repaint);
         if !already_queued {
-            self.enqueue_locked(&mut state, stage, key.clone(), samples, repaint.cloned());
+            if !should_throttle_scrub(&state, comp, repaint) {
+                self.enqueue_locked(&mut state, stage, key.clone(), samples, repaint.cloned());
+            }
         } else if let (Some(req), Some(ctx)) = (state.pending.as_mut(), repaint) {
             req.repaint = Some(ctx.clone());
         }
         if !wait_budget.is_zero() {
-            let deadline = Instant::now() + wait_budget;
+            let wait_started = Instant::now();
+            let deadline = wait_started + wait_budget;
             loop {
                 if let Some(cur) = &state.current
                     && cur.key == key
                 {
-                    return Some(cur.comp.clone());
+                    let out = cur.comp.clone();
+                    if repaint.is_some() {
+                        state.wait_spent += wait_started.elapsed();
+                    }
+                    return Some(out);
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
@@ -200,6 +226,9 @@ impl AsyncEval {
                 if timeout.timed_out() {
                     break;
                 }
+            }
+            if repaint.is_some() {
+                state.wait_spent += wait_started.elapsed();
             }
         }
         if let Some(cur) = &state.current
@@ -276,20 +305,28 @@ impl AsyncEval {
             c.key.comp == comp && c.key.revision == revision && c.key.time == time
         });
 
-        let wait_budget = if state.last_duration <= SLOW_THRESHOLD {
-            FAST_WAIT
-        } else {
-            Duration::ZERO
-        };
+        let wait_budget = inline_wait_budget(&mut state, repaint);
 
-        if (!same_current && !same_pending && !same_in_flight) || added_watch {
+        if same_pending {
+            // Batch newly watched attributes into the existing pending request
+            // without taking another snapshot or cancelling via epoch bump.
+            if let Some(req) = state.pending.as_mut() {
+                if added_watch && !req.watched.contains(&attr_key) {
+                    req.watched.push(attr_key.clone());
+                }
+                if let Some(ctx) = repaint {
+                    req.repaint = Some(ctx.clone());
+                }
+            }
+        } else if ((!same_current && !same_in_flight) || added_watch)
+            && !should_throttle_scrub(&state, &comp, repaint)
+        {
             self.enqueue_locked(&mut state, stage, key.clone(), None, repaint.cloned());
-        } else if let (Some(req), Some(ctx)) = (state.pending.as_mut(), repaint) {
-            req.repaint = Some(ctx.clone());
         }
 
         if !wait_budget.is_zero() {
-            let deadline = Instant::now() + wait_budget;
+            let wait_started = Instant::now();
+            let deadline = wait_started + wait_budget;
             loop {
                 if let Some(cur) = &state.current
                     && cur.key.comp == comp
@@ -298,10 +335,16 @@ impl AsyncEval {
                 {
                     if let Some(v) = value_from_comp(&cur.comp, path, attr) {
                         state.last_attrs.insert(attr_key, v.clone());
+                        if repaint.is_some() {
+                            state.wait_spent += wait_started.elapsed();
+                        }
                         return Some(v);
                     }
-                    if let Some(v) = cur.attrs.get(&attr_key) {
-                        return Some(v.clone());
+                    if let Some(v) = cur.attrs.get(&attr_key).cloned() {
+                        if repaint.is_some() {
+                            state.wait_spent += wait_started.elapsed();
+                        }
+                        return Some(v);
                     }
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -317,6 +360,9 @@ impl AsyncEval {
                 if timeout.timed_out() {
                     break;
                 }
+            }
+            if repaint.is_some() {
+                state.wait_spent += wait_started.elapsed();
             }
         }
 
@@ -367,6 +413,9 @@ impl AsyncEval {
             .get(&key.comp)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
+        if state.scrubbing {
+            state.last_scrub_enqueue = Some(Instant::now());
+        }
         state.pending = Some(Request {
             epoch,
             key,
@@ -377,6 +426,38 @@ impl AsyncEval {
         });
         self.inner.work_cv.notify_one();
     }
+}
+
+fn inline_wait_budget(state: &mut State, repaint: Option<&egui::Context>) -> Duration {
+    if state.scrubbing || state.last_duration > SLOW_THRESHOLD {
+        return Duration::ZERO;
+    }
+    if let Some(ctx) = repaint {
+        let frame = ctx.cumulative_frame_nr();
+        if state.wait_frame != Some(frame) {
+            state.wait_frame = Some(frame);
+            state.wait_spent = Duration::ZERO;
+        }
+        return FAST_WAIT.saturating_sub(state.wait_spent);
+    }
+    FAST_WAIT
+}
+
+fn should_throttle_scrub(state: &State, comp: &PrimPath, repaint: Option<&egui::Context>) -> bool {
+    if !state.scrubbing || !state.last_by_comp.contains_key(comp) {
+        return false;
+    }
+    let Some(last) = state.last_scrub_enqueue else {
+        return false;
+    };
+    let elapsed = last.elapsed();
+    if elapsed < SCRUB_MIN_INTERVAL {
+        if let Some(ctx) = repaint {
+            ctx.request_repaint_after(SCRUB_MIN_INTERVAL - elapsed);
+        }
+        return true;
+    }
+    false
 }
 
 fn worker_loop(inner: Arc<Inner>) {
@@ -688,6 +769,72 @@ mod tests {
             (c.layer(&layer).unwrap().transform.rotation.z - expected).abs() < 1e-3,
             "got {}, expected {expected}",
             c.layer(&layer).unwrap().transform.rotation.z
+        );
+    }
+
+    #[test]
+    fn per_frame_wait_budget_caps_inline_wait_and_batches_watched_attrs() {
+        // An expression slow enough to exceed FAST_WAIT (2 ms) while still
+        // under SLOW_THRESHOLD or on cold start.
+        let expr = "let k = 0; for (let i = 0; i < 400000; i++) { k = i % 3; } k + time * 10;";
+        let (stage, comp, layer) = stage_with_expr(expr);
+        let async_eval = AsyncEval::default();
+        let ctx = egui::Context::default();
+        let t = FrameRate::from_fps(30.0).frame_to_time(5);
+
+        // Multiple attr_value calls on the same UI frame must share one
+        // FAST_WAIT budget instead of stalling 2 ms * N, and newly watched
+        // attributes must batch into the existing pending request without
+        // bumping epoch once per widget.
+        let started = Instant::now();
+        let _ = async_eval.evaluate_comp(&stage, &comp, t, Vec::new(), None, Some(&ctx));
+        let epoch_after_first = async_eval.inner.epoch.load(Ordering::Relaxed);
+        for i in 0..8 {
+            let attr = format!("effect:param_{i:04}");
+            let _ = async_eval.attr_value(&stage, &layer, &attr, t, Some(&ctx));
+        }
+        let total = started.elapsed();
+        assert!(
+            total < Duration::from_millis(12),
+            "9 UI calls on the same frame should share one 2 ms budget, took {total:?}"
+        );
+        // If the first request stayed pending while attrs were added, epoch
+        // did not bump 8 extra times.
+        let epoch_after_attrs = async_eval.inner.epoch.load(Ordering::Relaxed);
+        assert!(
+            epoch_after_attrs - epoch_after_first <= 2,
+            "watched attrs should batch instead of bumping epoch per widget: {epoch_after_first} -> {epoch_after_attrs}"
+        );
+
+        // Wait for the initial snapshot, then verify CTI scrubbing throttles
+        // rapid enqueues and immediately clears when scrubbing ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if async_eval
+                .evaluate_comp(&stage, &comp, t, Vec::new(), None, None)
+                .is_some_and(|c| c.time == t)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        async_eval.set_scrubbing(true);
+        let before_scrub = async_eval.inner.epoch.load(Ordering::Relaxed);
+        for f in 6..16 {
+            let tf = FrameRate::from_fps(30.0).frame_to_time(f);
+            let _ = async_eval.evaluate_comp(&stage, &comp, tf, Vec::new(), None, Some(&ctx));
+        }
+        let during_scrub = async_eval.inner.epoch.load(Ordering::Relaxed);
+        assert!(
+            during_scrub - before_scrub <= 2,
+            "rapid CTI scrub should throttle redundant AsyncEval enqueues: {before_scrub} -> {during_scrub}"
+        );
+        async_eval.set_scrubbing(false);
+        let final_t = FrameRate::from_fps(30.0).frame_to_time(15);
+        let _ = async_eval.evaluate_comp(&stage, &comp, final_t, Vec::new(), None, Some(&ctx));
+        assert!(
+            async_eval.inner.epoch.load(Ordering::Relaxed) > during_scrub,
+            "releasing scrub should immediately enqueue the resting frame"
         );
     }
 }

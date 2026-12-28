@@ -107,7 +107,6 @@ struct PassStamper {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     guard: wgpu::Buffer,
-    guard_dst: wgpu::Buffer,
 }
 
 impl PassStamper {
@@ -115,15 +114,7 @@ impl PassStamper {
         let guard = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bae-render.timestamps.guard"),
             size: 256,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let guard_dst = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bae-render.timestamps.guard_dst"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -172,7 +163,6 @@ impl PassStamper {
             pipeline,
             bind_group,
             guard,
-            guard_dst,
         }
     }
 
@@ -229,14 +219,11 @@ impl PassStamper {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
-
-    fn barrier_before_resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.copy_buffer_to_buffer(&self.guard, 0, &self.guard_dst, 0, 4);
-    }
 }
 
 struct Slot {
     query: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
     comp: PrimPath,
@@ -247,7 +234,6 @@ struct Slot {
 
 /// Timestamp queries and their readback ring.
 pub(crate) struct GpuTimer {
-    resolve: wgpu::Buffer,
     slots: Vec<Slot>,
     /// The slot of the frame being encoded.
     current: Option<usize>,
@@ -273,6 +259,15 @@ fn readback(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
+fn resolve_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bae-render.timestamps.resolve"),
+        size: u64::from(MAX_QUERIES) * 8,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
 fn query_set(device: &wgpu::Device) -> wgpu::QuerySet {
     device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("bae-render.timestamps"),
@@ -292,15 +287,10 @@ impl GpuTimer {
             .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let stamper = (!inside_encoders).then(|| PassStamper::new(device));
         Some(Self {
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("bae-render.timestamps.resolve"),
-                size: u64::from(MAX_QUERIES) * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
             slots: (0..SLOTS)
                 .map(|_| Slot {
                     query: query_set(device),
+                    resolve: resolve_buffer(device),
                     buffer: readback(device),
                     state: Arc::new(AtomicU8::new(FREE)),
                     comp: PrimPath::root(),
@@ -317,6 +307,13 @@ impl GpuTimer {
             latest: Arc::new(Mutex::new((0, None))),
             callback: None,
         })
+    }
+
+    /// Whether any timestamp slot is currently awaiting GPU completion or readback.
+    pub fn has_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.state.load(Ordering::Acquire) == PENDING)
     }
 
     /// Sets or clears the callback invoked whenever GPU timestamps arrive.
@@ -361,6 +358,30 @@ impl GpuTimer {
         }
     }
 
+    /// Reserves a timestamp pair for `owner` and returns native
+    /// `RenderPassTimestampWrites` so `begin_render_pass` records start/end
+    /// timestamps directly on the pass (zero extra compute passes, zero copies,
+    /// and strict hardware ordering on Apple Silicon Metal).
+    pub fn render_pass_writes(
+        &mut self,
+        owner: StepOwner,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        if owner.is_none() {
+            return None;
+        }
+        let slot = self.current?;
+        let pair = self.slots[slot].pairs.len() as u32;
+        if (pair + 1) * 2 > MAX_QUERIES {
+            return None;
+        }
+        self.slots[slot].pairs.push(owner);
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.slots[slot].query,
+            beginning_of_pass_write_index: Some(pair * 2),
+            end_of_pass_write_index: Some(pair * 2 + 1),
+        })
+    }
+
     /// Reserves a timestamp pair for `owner` and writes its start stamp.
     pub fn begin_step(
         &mut self,
@@ -376,7 +397,7 @@ impl GpuTimer {
             return None;
         }
         self.slots[slot].pairs.push(owner);
-        self.write_stamp(slot, encoder, pair * 2, true);
+        self.write_stamp(slot, encoder, pair * 2, false);
         Some(pair)
     }
 
@@ -405,6 +426,7 @@ impl GpuTimer {
     pub fn finish(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        output_texture: Option<&wgpu::Texture>,
         cpu_times: Vec<(PrimPath, Duration)>,
     ) {
         let Some(slot) = self.current else { return };
@@ -415,17 +437,19 @@ impl GpuTimer {
         }
         let s = &mut self.slots[slot];
         if self.inside_encoders {
-            encoder.resolve_query_set(&s.query, 0..count, &self.resolve, 0);
-            encoder.copy_buffer_to_buffer(&self.resolve, 0, &s.buffer, 0, u64::from(count) * 8);
+            encoder.resolve_query_set(&s.query, 0..count, &s.resolve, 0);
+            encoder.copy_buffer_to_buffer(&s.resolve, 0, &s.buffer, 0, u64::from(count) * 8);
+        } else if let (Some(stamper), Some(tex)) = (&self.stamper, output_texture) {
+            stamper.depend_on_texture(encoder, tex);
         }
         s.cpu_times = cpu_times;
         s.count = count;
     }
 
-    /// After the frame's submission: resolves timestamps in a follow-up command
-    /// buffer on pass-boundary devices (Metal), starts reading them back, and
-    /// schedules a UI redraw once the GPU finishes so even a single static
-    /// frame receives its GPU render times.
+    /// After the frame's submission: on pass-boundary devices (Metal), defers
+    /// `resolve_query_set` until `on_submitted_work_done` confirms every render
+    /// and compute pass of the frame has retired its hardware counter writes,
+    /// then maps the readback buffer asynchronously and wakes the UI.
     pub fn submitted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, period_ns: f32) {
         let Some(slot) = self.current.take() else {
             return;
@@ -437,24 +461,6 @@ impl GpuTimer {
         if count == 0 {
             return;
         }
-        if !self.inside_encoders {
-            let mut resolve_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("bae-render.timestamps.resolve"),
-                });
-            if let Some(stamper) = &self.stamper {
-                stamper.barrier_before_resolve(&mut resolve_encoder);
-            }
-            resolve_encoder.resolve_query_set(&s.query, 0..count, &self.resolve, 0);
-            resolve_encoder.copy_buffer_to_buffer(
-                &self.resolve,
-                0,
-                &s.buffer,
-                0,
-                u64::from(count) * 8,
-            );
-            queue.submit([resolve_encoder.finish()]);
-        }
         let comp = s.comp.clone();
         let pairs = std::mem::take(&mut s.pairs);
         let cpu_times = std::mem::take(&mut s.cpu_times);
@@ -465,65 +471,92 @@ impl GpuTimer {
         let callback = self.callback.clone();
         let byte_len = u64::from(count) * 8;
         let period = f64::from(period_ns);
-        s.buffer
-            .slice(..byte_len)
-            .map_async(wgpu::MapMode::Read, move |r| {
-                let sample = if r.is_ok() {
-                    let ticks: Option<Vec<u64>> = buffer
-                        .slice(..byte_len)
-                        .get_mapped_range()
-                        .ok()
-                        .map(|data| {
-                            data.as_chunks::<8>()
-                                .0
-                                .iter()
-                                .map(|b| u64::from_le_bytes(*b))
-                                .collect()
-                        });
-                    buffer.unmap();
-                    ticks.map(|ticks| {
-                        let mut gpu = Vec::new();
-                        for (owner, &[start, end]) in pairs.iter().zip(ticks.as_chunks::<2>().0) {
-                            let dur = if start == u64::MAX || end == u64::MAX || end <= start {
-                                Duration::ZERO
-                            } else {
-                                let ns = (end - start) as f64 * period;
-                                if ns.is_finite() && ns <= MAX_STEP_NANOS {
-                                    Duration::from_nanos(ns as u64)
-                                } else {
+        let start_readback = move || {
+            let map_buf = buffer.clone();
+            buffer
+                .slice(..byte_len)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let sample = if r.is_ok() {
+                        let ticks: Option<Vec<u64>> = map_buf
+                            .slice(..byte_len)
+                            .get_mapped_range()
+                            .ok()
+                            .map(|data| {
+                                data.as_chunks::<8>()
+                                    .0
+                                    .iter()
+                                    .map(|b| u64::from_le_bytes(*b))
+                                    .collect()
+                            });
+                        map_buf.unmap();
+                        ticks.map(|ticks| {
+                            let mut gpu = Vec::new();
+                            for (owner, &[start, end]) in pairs.iter().zip(ticks.as_chunks::<2>().0)
+                            {
+                                let dur = if start == u64::MAX || end == u64::MAX || end <= start {
                                     Duration::ZERO
-                                }
-                            };
-                            add_step_time(&mut gpu, owner, dur);
-                        }
-                        let total = merge_layer_times(&cpu_times, &gpu);
-                        GpuLayerSample { comp, gpu, total }
-                    })
-                } else {
-                    None
-                };
-                state.store(FREE, Ordering::Release);
-                if let Some(sample) = sample {
-                    let stored = {
-                        let mut guard = latest.lock().unwrap_or_else(|e| e.into_inner());
-                        if seq > guard.0 {
-                            *guard = (seq, Some(sample.clone()));
-                            true
-                        } else {
-                            false
-                        }
+                                } else {
+                                    let ns = (end - start) as f64 * period;
+                                    if ns.is_finite() && ns <= MAX_STEP_NANOS {
+                                        Duration::from_nanos(ns as u64)
+                                    } else {
+                                        Duration::ZERO
+                                    }
+                                };
+                                add_step_time(&mut gpu, owner, dur);
+                            }
+                            let total = merge_layer_times(&cpu_times, &gpu);
+                            GpuLayerSample { comp, gpu, total }
+                        })
+                    } else {
+                        None
                     };
-                    if let Some(cb) = callback {
-                        cb(&sample.comp, &sample.total);
+                    state.store(FREE, Ordering::Release);
+                    if let Some(sample) = sample {
+                        let stored = {
+                            let mut guard = latest.lock().unwrap_or_else(|e| e.into_inner());
+                            if seq > guard.0 {
+                                *guard = (seq, Some(sample.clone()));
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if let Some(cb) = callback {
+                            cb(&sample.comp, &sample.total);
+                        }
+                        if stored {
+                            bae_gpu::warm_up::request_redraw();
+                        }
                     }
-                    if stored {
-                        bae_gpu::warm_up::request_redraw();
-                    }
-                }
+                });
+        };
+        if self.inside_encoders {
+            start_readback();
+            queue.on_submitted_work_done(bae_gpu::warm_up::request_redraw);
+        } else {
+            // On Apple Silicon Metal, `MTLCounterSampleBuffer` writes from
+            // `RenderPassTimestampWrites` are not hazard-tracked against a
+            // subsequent blit `resolveCounters:` command buffer. Submitting the
+            // resolve pass inside `on_submitted_work_done` guarantees every
+            // render/compute pass in the frame has retired before resolving.
+            let device = device.clone();
+            let queue_cb = queue.clone();
+            let query = s.query.clone();
+            let resolve = s.resolve.clone();
+            let dst = s.buffer.clone();
+            queue.on_submitted_work_done(move || {
+                let mut resolve_encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bae-render.timestamps.resolve"),
+                    });
+                resolve_encoder.resolve_query_set(&query, 0..count, &resolve, 0);
+                resolve_encoder.copy_buffer_to_buffer(&resolve, 0, &dst, 0, byte_len);
+                queue_cb.submit([resolve_encoder.finish()]);
+                start_readback();
+                queue_cb.on_submitted_work_done(bae_gpu::warm_up::request_redraw);
             });
-        // Wake an idle event loop as soon as the GPU completes this submission
-        // so `device.poll(Poll)` dispatches `map_async` immediately.
-        queue.on_submitted_work_done(bae_gpu::warm_up::request_redraw);
+        }
     }
 
     /// Polls pending readbacks without blocking and returns the newest unread
@@ -595,16 +628,17 @@ mod tests {
         comp.time = Time::ZERO;
         comp.layers = vec![a, b];
 
-        // Warm up pipelines on frame 0, then measure frames 1..=5.
+        // Warm up pipelines on frame 0, then measure 20 consecutive frames to
+        // verify native RenderPassTimestampWrites never drops to 0ns on Metal.
         let _ = renderer
             .render_frame(&comp, &RenderRequest::full())
             .expect("warmup render");
         renderer.wait_idle().expect("warmup idle");
         let _ = renderer.poll_layer_times();
 
-        for f in 1..=5 {
+        for f in 1..=20 {
             comp.time = Time::from_seconds(f as f64 / 30.0);
-            comp.layers[0].opacity = 0.2 + 0.1 * f as f32;
+            comp.layers[0].opacity = 0.2 + 0.03 * f as f32;
             let frame = renderer
                 .render_frame(&comp, &RenderRequest::full())
                 .expect("render");

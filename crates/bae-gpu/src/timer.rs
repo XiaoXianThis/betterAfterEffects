@@ -21,6 +21,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -379,6 +380,75 @@ impl FrameClockStamp {
     }
 }
 
+/// Number of pooled [`FrameClock`] slots kept on [`GpuContext`] so steady-state
+/// playback performs zero per-frame GPU query/buffer allocations.
+const CLOCK_POOL_SLOTS: usize = 6;
+const SLOT_FREE: u8 = 0;
+const SLOT_IN_USE: u8 = 1;
+
+struct FrameClockSlot {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    state: AtomicU8,
+}
+
+/// Reusable ring of timestamp query sets and readback buffers for [`FrameClock`].
+pub(crate) struct FrameClockPool {
+    slots: Vec<Arc<FrameClockSlot>>,
+    cursor: AtomicUsize,
+}
+
+impl FrameClockPool {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let size = 2 * wgpu::QUERY_SIZE as u64;
+        let slots = (0..CLOCK_POOL_SLOTS)
+            .map(|_| {
+                Arc::new(FrameClockSlot {
+                    queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("bae.frame-clock"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2,
+                    }),
+                    resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("bae.frame-clock.resolve"),
+                        size,
+                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    }),
+                    read: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("bae.frame-clock.read"),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    state: AtomicU8::new(SLOT_FREE),
+                })
+            })
+            .collect();
+        Self {
+            slots,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(&self) -> Option<Arc<FrameClockSlot>> {
+        let len = self.slots.len();
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let slot = &self.slots[(start + offset) % len];
+            if slot
+                .state
+                .compare_exchange(SLOT_FREE, SLOT_IN_USE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Arc::clone(slot));
+            }
+        }
+        None
+    }
+}
+
 /// The GPU time of a stretch of submissions on the queue, read without
 /// waiting: [`Self::start`] submits a pass that stamps the time before them,
 /// [`Self::stop`] (or [`Self::stop_after`]) one that stamps it after and hands
@@ -386,34 +456,40 @@ impl FrameClockStamp {
 /// CPU it does not count the time the work waited in the queue, nor how late
 /// the completion was noticed.
 pub struct FrameClock {
-    queries: wgpu::QuerySet,
+    slot: Option<Arc<FrameClockSlot>>,
     period_ns: f64,
     inside_encoders: bool,
 }
 
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.state.store(SLOT_FREE, Ordering::Release);
+        }
+    }
+}
+
 impl FrameClock {
-    /// Stamps the start; `None` without timestamp support.
+    /// Stamps the start; `None` without timestamp support or when every pooled
+    /// readback slot is still in flight.
     pub fn start(ctx: &GpuContext) -> Option<Self> {
         if !ctx.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
+        let slot = ctx.frame_clock_pool().acquire()?;
         let inside_encoders = ctx
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let queries = ctx.device().create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("bae.frame-clock"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 2,
-        });
         let mut encoder = ctx.device().create_command_encoder(&Default::default());
         if inside_encoders {
-            encoder.write_timestamp(&queries, 0);
+            encoder.write_timestamp(&slot.queries, 0);
         } else {
-            ctx.frame_clock_stamp().stamp(&mut encoder, &queries, 0);
+            ctx.frame_clock_stamp()
+                .stamp(&mut encoder, &slot.queries, 0);
         }
         ctx.queue().submit([encoder.finish()]);
         Some(Self {
-            queries,
+            slot: Some(slot),
             period_ns: f64::from(ctx.queue().get_timestamp_period()),
             inside_encoders,
         })
@@ -429,30 +505,21 @@ impl FrameClock {
     /// writes to `texture` so pass-boundary GPUs (Apple Silicon Metal) cannot
     /// schedule the end compute pass concurrently with the frame's render pass.
     pub fn stop_after(
-        self,
+        mut self,
         ctx: &GpuContext,
         texture: Option<&wgpu::Texture>,
         done: impl FnOnce(Duration) + Send + 'static,
     ) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
         let device = ctx.device();
         let size = 2 * wgpu::QUERY_SIZE as u64;
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bae.frame-clock.resolve"),
-            size,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bae.frame-clock.read"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
         if self.inside_encoders {
             let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.write_timestamp(&self.queries, 1);
-            encoder.resolve_query_set(&self.queries, 0..2, &resolve, 0);
-            encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, size);
+            encoder.write_timestamp(&slot.queries, 1);
+            encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
+            encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, size);
             ctx.queue().submit([encoder.finish()]);
         } else {
             let stamper = ctx.frame_clock_stamp();
@@ -463,7 +530,7 @@ impl FrameClock {
             if let Some(tex) = texture {
                 stamper.depend_on_texture(&mut stamp_encoder, tex);
             }
-            stamper.stamp(&mut stamp_encoder, &self.queries, 1);
+            stamper.stamp(&mut stamp_encoder, &slot.queries, 1);
             // Submit `resolve_query_set` in a separate command buffer so Metal's
             // `resolveCounters` never races with the stamp pass's counter write.
             let mut resolve_encoder =
@@ -471,27 +538,28 @@ impl FrameClock {
                     label: Some("bae.frame-clock.resolve"),
                 });
             stamper.barrier_before_resolve(&mut resolve_encoder);
-            resolve_encoder.resolve_query_set(&self.queries, 0..2, &resolve, 0);
-            resolve_encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, size);
+            resolve_encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
+            resolve_encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, size);
             ctx.queue()
                 .submit([stamp_encoder.finish(), resolve_encoder.finish()]);
         }
         let period = self.period_ns;
-        let buffer = read.clone();
-        read.slice(..)
+        let read_slot = Arc::clone(&slot);
+        slot.read
+            .slice(..)
             .map_async(wgpu::MapMode::Read, move |mapped| {
                 // Unreadable or invalid stamps (lost device / driver glitch) count as zero.
                 let ns = mapped
                     .ok()
                     .and_then(|()| {
                         let stamps: [u64; 2] = {
-                            let bytes = buffer.slice(..).get_mapped_range().ok()?;
+                            let bytes = read_slot.read.slice(..).get_mapped_range().ok()?;
                             let word = |i: usize| {
                                 u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
                             };
                             [word(0), word(1)]
                         };
-                        buffer.unmap();
+                        read_slot.read.unmap();
                         let (start, end) = (stamps[0], stamps[1]);
                         if start == u64::MAX || end == u64::MAX || end <= start {
                             return Some(0.0);
@@ -504,6 +572,7 @@ impl FrameClock {
                         })
                     })
                     .unwrap_or(0.0);
+                read_slot.state.store(SLOT_FREE, Ordering::Release);
                 done(Duration::from_nanos(ns as u64));
             });
     }

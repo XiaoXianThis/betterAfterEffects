@@ -1948,7 +1948,15 @@ impl Renderer {
 
     /// Blocks until the GPU has finished all submitted work.
     pub fn wait_idle(&self) -> Result<(), RenderError> {
-        Ok(self.gpu.wait_idle()?)
+        self.gpu.wait_idle()?;
+        if self
+            .gpu_timer
+            .as_ref()
+            .is_some_and(crate::gpu_timer::GpuTimer::has_pending)
+        {
+            self.gpu.wait_idle()?;
+        }
+        Ok(())
     }
 
     /// Converts a frame to 8-bit RGBA on the GPU and reads it back (blocking).

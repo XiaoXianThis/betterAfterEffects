@@ -1789,6 +1789,9 @@ impl Panel for CompositionViewer {
                 gpu.playback
                     .set_auto_drop_frames(auto_drop && playback.is_some() && caching.is_none());
                 gpu.playback.set_scrubbing(cti_scrubbing);
+                if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                    async_eval.set_scrubbing(cti_scrubbing);
+                }
                 gpu.playback.set_measure_layer_times(measure);
                 if let Some((image, actual, errors)) = gpu.playback.poll(
                     cx.stage,
@@ -2154,6 +2157,9 @@ impl Panel for CompositionViewer {
         }
 
         let cti_scrubbing = session.lock().cti_scrubbing;
+        if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+            async_eval.set_scrubbing(cti_scrubbing);
+        }
         if let Some(g) = self.gpu.as_mut() {
             g.display = self.display.render();
             g.roi = self.display.roi();
