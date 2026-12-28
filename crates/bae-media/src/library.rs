@@ -1223,7 +1223,14 @@ pub struct MediaLibrary {
     /// When idle decoders were last closed ([`Self::now`]).
     swept: AtomicU64,
     /// Files that failed to open, with why ([`Self::open_error`]).
-    failed: Mutex<HashMap<PathBuf, String>>,
+    failed: Mutex<HashMap<PathBuf, OpenFailure>>,
+}
+
+/// Recorded open/decode failure for a path in [`MediaLibrary`].
+#[derive(Clone)]
+struct OpenFailure {
+    message: String,
+    unsupported_format: bool,
 }
 
 impl std::fmt::Debug for MediaLibrary {
@@ -1266,16 +1273,29 @@ impl MediaLibrary {
     /// it was tried (a codec the system lacks, a damaged file); `None` once
     /// it opens, or after [`Self::invalidate`].
     pub fn open_error(&self, path: &Path) -> Option<String> {
-        self.failed.lock().get(path).cloned()
+        self.failed.lock().get(path).map(|f| f.message.clone())
+    }
+
+    /// Whether the last open failure for `path` was an unrecognized/unsupported
+    /// media format ([`MediaError::UnsupportedFormat`], e.g. `.swf`).
+    pub fn open_error_is_unsupported(&self, path: &Path) -> bool {
+        self.failed
+            .lock()
+            .get(path)
+            .is_some_and(|f| f.unsupported_format)
     }
 
     fn failed(&self, path: &Path, error: &MediaError) {
         if matches!(error, MediaError::Canceled) {
             return;
         }
-        self.failed
-            .lock()
-            .insert(path.to_owned(), error.to_string());
+        self.failed.lock().insert(
+            path.to_owned(),
+            OpenFailure {
+                message: error.to_string(),
+                unsupported_format: matches!(error, MediaError::UnsupportedFormat(_)),
+            },
+        );
     }
 
     /// Extracts embedded media under `dir` (e.g. the project's `cache/`

@@ -6450,6 +6450,84 @@ mod tests {
         }
     }
 
+    /// An unsupported footage format on disk (such as `.swf`) renders AE's
+    /// colour-bars placeholder with a warning instead of failing the Render
+    /// Queue item.
+    #[test]
+    fn unsupported_format_footage_renders_colour_bars_with_warning() {
+        use bae_model::{AuthorId, CommandRegistry};
+        use serde_json::json;
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let swf = dir.path().join("Zombie_Jackson.swf");
+        std::fs::write(&swf, b"FWS\x09\x10\x00\x00\x00not-flash-payload").unwrap();
+
+        let (mut stage, comp) = project();
+        let mut registry = CommandRegistry::with_builtins();
+        bae_motion::register_commands(&mut registry);
+        let author = AuthorId::new("test:swf").unwrap();
+        registry
+            .execute(
+                &mut stage,
+                &author,
+                "item.import",
+                json!({
+                    "files": [{
+                        "path": swf,
+                        "name": "Zombie_Jackson.swf",
+                        "attrs": {
+                            "width": {"type": "int", "value": 64},
+                            "height": {"type": "int", "value": 48}
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+        let asset = stage
+            .children(&PrimPath::new(bae_motion::query::ASSETS_FOLDER).unwrap())
+            .into_iter()
+            .find(|p| bae_motion::query::display_name_of(&stage, p) == "Zombie_Jackson.swf")
+            .unwrap();
+        registry
+            .execute(
+                &mut stage,
+                &author,
+                "layer.create",
+                json!({"comp": comp, "source": asset, "kind": "footage"}),
+            )
+            .unwrap();
+        let info = bae_motion::query::comp_info(&stage, &comp).unwrap();
+        let queue = SharedRenderQueue::default();
+        {
+            let mut q = queue.lock();
+            let id = q.add_with_format(&info, dir.path(), ExportFormat::Png);
+            let item = q.item_mut(id).unwrap();
+            (item.start, item.end) = (0, 2);
+            item.outputs[0].output = dir.path().join("out_[####].png").to_string_lossy().into();
+            assert!(q.begin());
+        }
+        let snapshot = crate::preview_snapshot::PreviewSnapshot::take(&stage);
+        let evaluator = AnimEvaluator::new(None);
+        run_worker(&queue, &snapshot, gpu, &[], None, evaluator, None);
+        let q = queue.lock();
+        match &q.items()[0].status {
+            ItemStatus::Done {
+                files: 3, warnings, ..
+            } => {
+                let [warning] = &warnings[..] else {
+                    panic!("{warnings:?}");
+                };
+                assert!(warning.contains("Zombie_Jackson.swf"), "{warning}");
+                assert!(warning.contains("0–2"), "{warning}");
+                assert!(dir.path().join("out_0000.png").exists());
+                assert!(dir.path().join("out_0002.png").exists());
+            }
+            status => panic!("expected Done with warning, got {status:?}"),
+        }
+    }
+
     #[test]
     fn worker_renders_cancels_and_reports_errors() {
         let Some(gpu) = gpu() else {
