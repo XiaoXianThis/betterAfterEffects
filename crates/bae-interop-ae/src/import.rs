@@ -243,9 +243,11 @@ pub fn plan_import(
                 ctx.report.assets.push(new.clone());
                 let report = &mut ctx.report;
                 let file = files.next().expect("one for each asset");
+                let resolved_path = file.as_ref().map(|f| f.original.clone());
                 if crate::relink::relink(&mut t, old, doc, file, report) {
                     report.changed_footage.push(new.clone());
                 }
+                crate::relink::load_data_footage(&mut t, resolved_path.as_deref());
                 crate::relink::mark_vector_footage(&mut t);
             }
             _ => ctx.rewrite_tree(&mut t, &[], None),

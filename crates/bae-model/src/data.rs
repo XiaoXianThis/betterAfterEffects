@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 
 /// Asset attribute: the data file's text.
 pub const SOURCE: &str = "data:source";
-/// Asset attribute: `json`, `csv`, `tsv` or `mgjson`.
+/// Asset attribute: `json`, `csv`, `tsv`, `mgjson` or `jsx`.
 pub const FORMAT: &str = "data:format";
 
 /// The kinds of data file.
@@ -32,16 +32,18 @@ pub enum DataFormat {
     Csv,
     Tsv,
     Mgjson,
+    Jsx,
 }
 
 impl DataFormat {
-    /// From a file extension (`json`, `csv`, `tsv`, `mgjson`), any case.
+    /// From a file extension (`json`, `csv`, `tsv`, `mgjson`, `jsx`), any case.
     pub fn from_extension(ext: &str) -> Option<Self> {
         Some(match ext.to_ascii_lowercase().as_str() {
             "json" => Self::Json,
             "csv" => Self::Csv,
             "tsv" => Self::Tsv,
             "mgjson" => Self::Mgjson,
+            "jsx" => Self::Jsx,
             _ => return None,
         })
     }
@@ -53,6 +55,7 @@ impl DataFormat {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Mgjson => "mgjson",
+            Self::Jsx => "jsx",
         }
     }
 
@@ -355,6 +358,7 @@ impl DataSource {
             streams: FxHashMap::default(),
             duration: None,
         };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         match format {
             DataFormat::Json => out.json = parse_json(text)?,
             DataFormat::Csv => out.table = parse_table(text, b','),
@@ -363,6 +367,9 @@ impl DataSource {
                 out.json = parse_json(text)?;
                 out.read_mgjson()?;
             }
+            // JavaScript expression library (.jsx, AE-ANI-466): evaluated by the
+            // expression engine when `footage(...).sourceData` is read.
+            DataFormat::Jsx => {}
         }
         Ok(out)
     }
@@ -504,6 +511,7 @@ impl DataSource {
                 Some(Json::Array(items)) => mg_outline(items, &[]),
                 _ => Vec::new(),
             },
+            DataFormat::Jsx => Vec::new(),
         }
     }
 
@@ -542,6 +550,7 @@ impl DataSource {
                     _ => node.get("value").map(sample_value),
                 }
             }
+            DataFormat::Jsx => None,
         }
     }
 
@@ -935,5 +944,14 @@ mod tests {
                 decimals: Some(2)
             }
         );
+
+        // .jsx expression libraries (AE-ANI-466) and UTF-8 BOM handling.
+        assert_eq!(DataFormat::from_extension("JSX"), Some(DataFormat::Jsx));
+        assert_eq!(DataFormat::Jsx.token(), "jsx");
+        let jsx = DataSource::parse(DataFormat::Jsx, "\u{feff}{ f() { return 1; } }").unwrap();
+        assert!(jsx.outline().is_empty());
+        assert_eq!(jsx.value(&[0], 0.0), None);
+        let bom_json = DataSource::parse(DataFormat::Json, "\u{feff}{\"a\":42}").unwrap();
+        assert_eq!(bom_json.value(&[0], 0.0), Some(DataValue::Number(42.0)));
     }
 }
