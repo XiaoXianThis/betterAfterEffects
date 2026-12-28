@@ -2211,12 +2211,266 @@ impl CompiledComp {
 /// ([`Evaluator::evaluate_comp_shared`]).
 pub(crate) type Reuse = Vec<Option<EvaluatedLayer>>;
 
+/// Which layers [`Evaluator`] evaluates during a composition evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EvalMask {
+    /// Evaluate every layer in the composition (the default, used by tests and
+    /// callers inspecting arbitrary layers).
+    #[default]
+    All,
+    /// Only evaluate layers that can affect rendered output at `(time, frame)` —
+    /// visible layers, active audio layers, active cameras/lights, and their
+    /// transitive parents, track mattes, layer-parameter effect sources,
+    /// environment-light sources, `sampleImage` targets, and explicit `keep`
+    /// layers. Hidden layers read by another layer's expression
+    /// (`thisComp.layer(...)`) are still evaluated lazily on demand through the
+    /// expression memo.
+    RenderNeeded {
+        /// When `true`, solo switches are ignored (Render Settings ▸ Solo
+        /// Switches: All Off).
+        ignore_solo: bool,
+        /// Additional layers to evaluate even when hidden or inactive (e.g.
+        /// selected UI layers or Layer Viewer `beyond`).
+        keep: Vec<PrimPath>,
+    },
+}
+
+fn mark_prop_prim_refs(
+    prop: &Prop,
+    places: &rustc_hash::FxHashMap<PrimPath, usize>,
+    needed: &mut [bool],
+    changed: &mut bool,
+) {
+    let mut mark_val = |v: &Value| {
+        if let Value::PrimRef(p) = v
+            && let Some(&idx) = places.get(p)
+            && !needed[idx]
+        {
+            needed[idx] = true;
+            *changed = true;
+        }
+    };
+    match prop {
+        Prop::Static(v) => mark_val(v),
+        Prop::Curve(c) => {
+            for (_, v) in c.keys() {
+                mark_val(v);
+            }
+        }
+        Prop::Expr(e) => mark_prop_prim_refs(&e.base, places, needed, changed),
+    }
+}
+
+fn mark_prim_tree_refs(
+    prim: &CompiledPrim,
+    places: &rustc_hash::FxHashMap<PrimPath, usize>,
+    needed: &mut [bool],
+    changed: &mut bool,
+) {
+    for (_, prop) in &prim.attrs {
+        mark_prop_prim_refs(prop, places, needed, changed);
+    }
+    for child in &prim.children {
+        mark_prim_tree_refs(child, places, needed, changed);
+    }
+}
+
+fn mark_effect_refs(
+    effect: &CompiledEffect,
+    places: &rustc_hash::FxHashMap<PrimPath, usize>,
+    needed: &mut [bool],
+    changed: &mut bool,
+) {
+    for (_, prop) in &effect.params {
+        mark_prop_prim_refs(prop, places, needed, changed);
+    }
+    for child in &effect.children {
+        mark_prim_tree_refs(child, places, needed, changed);
+    }
+}
+
+fn skipped_layer(layer: &CompiledLayer, index: usize, time: Time, active: bool) -> EvaluatedLayer {
+    EvaluatedLayer {
+        pace: Pace::Unknown,
+        stays: None,
+        path: layer.path.clone(),
+        name: layer.name.clone(),
+        kind: layer.kind,
+        index,
+        timing: layer.timing,
+        layer_time: layer.timing.layer_time(time),
+        active,
+        visible: false,
+        skipped: true,
+        switches: layer.switches,
+        source: LayerSource::None,
+        motion_blur_times: Vec::new(),
+        frame_blend_span: None,
+        parent: layer.parent,
+        opacity: 0.0,
+        local_matrix: DMat4::IDENTITY,
+        world_matrix: DMat4::IDENTITY,
+        flat_matrix: DMat4::IDENTITY,
+        transform: Transform::default(),
+        blend_mode: layer.blend_mode.clone(),
+        track_matte: layer.track_matte,
+        track_matte_layer: layer.track_matte_layer,
+        masks: Vec::new(),
+        effects: Vec::new(),
+        layer_styles: None,
+        contents: Arc::from([]),
+        text: None,
+        text_animators: Arc::from([]),
+        text_path: None,
+        text_fill_and_stroke: layer.text_fill_and_stroke,
+        text_character_blend: layer.text_character_blend.clone(),
+        text_anchor: crate::evaluated::TextAnchor::default(),
+        camera: None,
+        light: None,
+        material: None,
+        geometry: None,
+        mesh: None,
+        depends_on: Vec::new(),
+        read_precomps: Vec::new(),
+    }
+}
+
 impl CompiledComp {
+    /// Expands `needed` to its transitive dependency closure over parents,
+    /// track mattes, environment-light sources, and effect layer-parameter refs.
+    fn close_needed(&self, needed: &mut [bool]) {
+        loop {
+            let mut changed = false;
+            for i in 0..self.layers.len() {
+                if !needed[i] {
+                    continue;
+                }
+                let layer = &self.layers[i];
+                for dep in [
+                    layer.parent,
+                    layer.track_matte_layer,
+                    layer.light.as_ref().and_then(|l| l.source),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if dep < needed.len() && !needed[dep] {
+                        needed[dep] = true;
+                        changed = true;
+                    }
+                }
+                for effect in &layer.effects {
+                    mark_effect_refs(effect, &self.places, needed, &mut changed);
+                }
+                if let Some(styles) = &layer.layer_styles {
+                    mark_effect_refs(styles, &self.places, needed, &mut changed);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_single_layer(
+        &self,
+        i: usize,
+        layer: &CompiledLayer,
+        time: Time,
+        comp_id: usize,
+        js: Option<&Ctx<'_>>,
+        visible: bool,
+        active: bool,
+        layer_times: Option<&mut [Duration]>,
+    ) -> EvaluatedLayer {
+        let started = layer_times.is_some().then(Instant::now);
+        let lt = layer.timing.layer_time(time);
+        let cx = Cx {
+            comp: comp_id,
+            layer: i,
+            ct: time,
+            lt,
+            js,
+        };
+        let tf = sample_transform(layer, &cx);
+        let evaluated = EvaluatedLayer {
+            pace: Pace::Unknown,
+            stays: None,
+            path: layer.path.clone(),
+            name: layer.name.clone(),
+            kind: layer.kind,
+            index: i,
+            timing: layer.timing,
+            layer_time: lt,
+            active,
+            visible,
+            skipped: false,
+            switches: layer.switches,
+            source: sample_source(layer, &cx),
+            motion_blur_times: if self.motion_blur.enabled && layer.switches.motion_blur {
+                self.motion_blur
+                    .sample_times(time, self.frame_rate, self.motion_blur.samples)
+            } else {
+                Vec::new()
+            },
+            // The comp switches decide in the renderer: nested, the
+            // comps and pre-comp layers above count (AE).
+            frame_blend_span: (layer.switches.frame_blending != FrameBlending::Off
+                && matches!(layer.source, CompiledSource::Asset(..)))
+            .then(|| source_span(layer, &cx, self.frame_rate.frame_duration())),
+            parent: layer.parent,
+            opacity: (tf.opacity / 100.0).clamp(0.0, 1.0),
+            local_matrix: DMat4::IDENTITY,
+            world_matrix: DMat4::IDENTITY,
+            flat_matrix: DMat4::IDENTITY,
+            transform: tf,
+            blend_mode: layer.blend_mode.clone(),
+            track_matte: layer.track_matte,
+            track_matte_layer: layer.track_matte_layer,
+            masks: layer.masks.iter().map(|m| sample_mask(m, &cx)).collect(),
+            effects: layer
+                .effects
+                .iter()
+                .map(|e| sample_effect(e, &cx))
+                .collect(),
+            layer_styles: layer.layer_styles.as_ref().map(|e| sample_effect(e, &cx)),
+            contents: sample_prims(&layer.contents, layer.fixed_contents.as_ref(), &cx),
+            text: layer.text.as_ref().and_then(|p| match p.sample(&cx) {
+                Value::TextDocument(doc) => Some(doc),
+                _ => None,
+            }),
+            text_animators: sample_prims(
+                &layer.text_animators,
+                layer.fixed_animators.as_ref(),
+                &cx,
+            ),
+            text_path: layer.text_path_at(&cx),
+            text_fill_and_stroke: layer.text_fill_and_stroke,
+            text_character_blend: layer.text_character_blend.clone(),
+            text_anchor: layer.text_anchor_at(&cx),
+            camera: None,
+            light: None,
+            material: None,
+            geometry: None,
+            mesh: None,
+            depends_on: Vec::new(),
+            read_precomps: Vec::new(),
+        };
+        if let (Some(started), Some(times)) = (started, layer_times)
+            && let Some(slot) = times.get_mut(i)
+        {
+            *slot += started.elapsed();
+        }
+        evaluated
+    }
+
     /// Evaluates the comp at `time`; `frame`: the time that says which layers
     /// are on, another one for a shutter sample. With `reuse`, the layers it does not
     /// sample again are taken as they are, except what depends on other
     /// layers (visibility under solo, matrices, camera and light state),
     /// which is worked out for every layer as without it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate(
         &self,
         time: Time,
@@ -2225,11 +2479,12 @@ impl CompiledComp {
         js: Option<&Ctx<'_>>,
         reuse: Option<Reuse>,
         mut layer_times: Option<&mut [Duration]>,
+        eval_mask: &EvalMask,
+        samples: Option<&crate::ImageSamples>,
     ) -> EvaluatedComp {
         let n = self.layers.len();
         let mut kept = reuse.unwrap_or_default();
         kept.resize_with(n, || None);
-        let sampled: Vec<bool> = kept.iter().map(Option::is_none).collect();
         // The kinds of layers one is soloed among.
         let mut soloed: Vec<SoloGroup> = Vec::new();
         for l in &self.layers {
@@ -2243,14 +2498,44 @@ impl CompiledComp {
             l.switches.enabled && active && solo
         };
 
+        let mut needed: Vec<bool> = match eval_mask {
+            EvalMask::All => vec![true; n],
+            EvalMask::RenderNeeded { ignore_solo, keep } => {
+                let mut needed: Vec<bool> = self
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        let active = l.timing.is_active(frame);
+                        let vis = if *ignore_solo {
+                            l.switches.enabled && active
+                        } else {
+                            shown(l, active)
+                        };
+                        let audio = active && l.kind == LayerKind::Audio;
+                        let cam_or_light = matches!(l.kind, LayerKind::Camera | LayerKind::Light)
+                            && l.switches.enabled
+                            && active;
+                        vis || audio
+                            || cam_or_light
+                            || keep.contains(&l.path)
+                            || samples.is_some_and(|s| s.reads(&l.path))
+                    })
+                    .collect();
+                self.close_needed(&mut needed);
+                needed
+            }
+        };
+
         // Expressions: memoise them first so long chains stay shallow (see
         // warm_up). Fast-path ones read only their own property: no chains.
         if js.is_some() && self.has_js_expressions {
+            let mut warmed = vec![false; n];
             let mut props: Vec<(usize, &ExprProp)> = Vec::new();
             for (i, l) in self.layers.iter().enumerate() {
-                if kept[i].is_some() {
+                if !needed[i] || kept[i].is_some() {
                     continue;
                 }
+                warmed[i] = true;
                 l.for_each_expr(|e| {
                     if e.chains() {
                         props.push((i, e));
@@ -2265,9 +2550,8 @@ impl CompiledComp {
                 js,
             };
             expr::warm_up(
-                props.len(),
-                |k| {
-                    let (i, e) = props[k];
+                &mut props,
+                |&(i, e)| {
                     let started = layer_times.is_some().then(Instant::now);
                     expr::evaluate(js.expect("js"), &cx_of(i), e);
                     if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
@@ -2276,13 +2560,29 @@ impl CompiledComp {
                         *slot += started.elapsed();
                     }
                 },
-                |k| {
-                    let (i, e) = props[k];
+                |&(i, e)| {
                     expr::memoize_pre(&cx_of(i), e);
+                },
+                |props| {
+                    // If a deferred chain read through a hidden/skipped layer,
+                    // bring that layer's chaining expressions into warm_up so
+                    // deep hidden chains (> MAX_DEPTH) resolve without false
+                    // cycle cuts.
+                    for dep in expr::scope_dep_layers(comp_id) {
+                        if dep < n && !warmed[dep] {
+                            warmed[dep] = true;
+                            self.layers[dep].for_each_expr(|e| {
+                                if e.chains() {
+                                    props.push((dep, e));
+                                }
+                            });
+                        }
+                    }
                 },
             );
         }
 
+        let mut sampled: Vec<bool> = vec![false; n];
         // Pass 1: everything that does not depend on other layers.
         let mut out: Vec<EvaluatedLayer> = self
             .layers
@@ -2308,91 +2608,59 @@ impl CompiledComp {
                     l.mesh = None;
                     return l;
                 }
-                let started = layer_times.is_some().then(Instant::now);
-                let lt = layer.timing.layer_time(time);
-                let cx = Cx {
-                    comp: comp_id,
-                    layer: i,
-                    ct: time,
-                    lt,
-                    js,
-                };
                 let active = layer.timing.is_active(frame);
-                let visible = shown(layer, active);
-                let tf = sample_transform(layer, &cx);
-                let evaluated = EvaluatedLayer {
-                    pace: Pace::Unknown,
-                    stays: None,
-                    path: layer.path.clone(),
-                    name: layer.name.clone(),
-                    kind: layer.kind,
-                    index: i,
-                    timing: layer.timing,
-                    layer_time: lt,
-                    active,
-                    visible,
-                    switches: layer.switches,
-                    source: sample_source(layer, &cx),
-                    motion_blur_times: if self.motion_blur.enabled && layer.switches.motion_blur {
-                        self.motion_blur.sample_times(
-                            time,
-                            self.frame_rate,
-                            self.motion_blur.samples,
-                        )
-                    } else {
-                        Vec::new()
-                    },
-                    // The comp switches decide in the renderer: nested, the
-                    // comps and pre-comp layers above count (AE).
-                    frame_blend_span: (layer.switches.frame_blending != FrameBlending::Off
-                        && matches!(layer.source, CompiledSource::Asset(..)))
-                    .then(|| source_span(layer, &cx, self.frame_rate.frame_duration())),
-                    parent: layer.parent,
-                    opacity: (tf.opacity / 100.0).clamp(0.0, 1.0),
-                    local_matrix: DMat4::IDENTITY,
-                    world_matrix: DMat4::IDENTITY,
-                    flat_matrix: DMat4::IDENTITY,
-                    transform: tf,
-                    blend_mode: layer.blend_mode.clone(),
-                    track_matte: layer.track_matte,
-                    track_matte_layer: layer.track_matte_layer,
-                    masks: layer.masks.iter().map(|m| sample_mask(m, &cx)).collect(),
-                    effects: layer
-                        .effects
-                        .iter()
-                        .map(|e| sample_effect(e, &cx))
-                        .collect(),
-                    layer_styles: layer.layer_styles.as_ref().map(|e| sample_effect(e, &cx)),
-                    contents: sample_prims(&layer.contents, layer.fixed_contents.as_ref(), &cx),
-                    text: layer.text.as_ref().and_then(|p| match p.sample(&cx) {
-                        Value::TextDocument(doc) => Some(doc),
-                        _ => None,
-                    }),
-                    text_animators: sample_prims(
-                        &layer.text_animators,
-                        layer.fixed_animators.as_ref(),
-                        &cx,
-                    ),
-                    text_path: layer.text_path_at(&cx),
-                    text_fill_and_stroke: layer.text_fill_and_stroke,
-                    text_character_blend: layer.text_character_blend.clone(),
-                    text_anchor: layer.text_anchor_at(&cx),
-                    camera: None,
-                    light: None,
-                    material: None,
-                    geometry: None,
-                    mesh: None,
-                    depends_on: Vec::new(),
-                    read_precomps: Vec::new(),
-                };
-                if let (Some(started), Some(times)) = (started, layer_times.as_deref_mut())
-                    && let Some(slot) = times.get_mut(i)
-                {
-                    *slot += started.elapsed();
+                if !needed[i] {
+                    return skipped_layer(layer, i, time, active);
                 }
-                evaluated
+                sampled[i] = true;
+                let visible = shown(layer, active);
+                self.eval_single_layer(
+                    i,
+                    layer,
+                    time,
+                    comp_id,
+                    js,
+                    visible,
+                    active,
+                    layer_times.as_deref_mut(),
+                )
             })
             .collect();
+
+        // If an expression issued a first-time `sampleImage` request against a
+        // hidden layer during Pass 1, evaluate that target (and its deps) now
+        // so the renderer can fulfil the sample on the very first round.
+        if let Some(samples) = samples
+            && !matches!(eval_mask, EvalMask::All)
+        {
+            let mut newly_needed = false;
+            for (i, layer) in self.layers.iter().enumerate() {
+                if !needed[i] && samples.reads(&layer.path) {
+                    needed[i] = true;
+                    newly_needed = true;
+                }
+            }
+            if newly_needed {
+                self.close_needed(&mut needed);
+                for (i, layer) in self.layers.iter().enumerate() {
+                    if needed[i] && out[i].skipped {
+                        sampled[i] = true;
+                        let active = layer.timing.is_active(frame);
+                        let visible = shown(layer, active);
+                        out[i] = self.eval_single_layer(
+                            i,
+                            layer,
+                            time,
+                            comp_id,
+                            js,
+                            visible,
+                            active,
+                            layer_times.as_deref_mut(),
+                        );
+                    }
+                }
+            }
+        }
 
         // Wiggly and Expression Selectors: the time, and the expression's
         // value for every text unit.
@@ -2430,8 +2698,8 @@ impl CompiledComp {
         let is_cam_or_light =
             |i: &usize| matches!(self.layers[*i].kind, LayerKind::Camera | LayerKind::Light);
         let order: Vec<usize> = (0..n)
-            .filter(is_cam_or_light)
-            .chain((0..n).filter(|i| !is_cam_or_light(i)))
+            .filter(|i| !out[*i].skipped && is_cam_or_light(i))
+            .chain((0..n).filter(|i| !out[*i].skipped && !is_cam_or_light(i)))
             .collect();
         let mut visiting = Vec::new();
         for i in order {
@@ -2439,6 +2707,9 @@ impl CompiledComp {
         }
         // Camera / light state needs the final world matrices.
         for (i, layer) in self.layers.iter().enumerate() {
+            if out[i].skipped {
+                continue;
+            }
             let started = layer_times.is_some().then(Instant::now);
             let cx = Cx {
                 comp: comp_id,
@@ -2618,6 +2889,14 @@ impl CompiledComp {
         let epoch = js.map(|_| self.epoch);
         let mut all_stay = true;
         for (l, layer) in out.iter_mut().zip(&self.layers) {
+            if l.skipped {
+                l.stays = None;
+                l.pace = Pace::Unknown;
+                if layer.switches.enabled {
+                    all_stay = false;
+                }
+                continue;
+            }
             let (draws, lies) = l.stays.unwrap_or_else(|| {
                 let (draws, lies) = layer.steady;
                 (
@@ -3105,6 +3384,8 @@ pub struct Evaluator {
     last_layer_times: Option<Arc<[(PrimPath, Duration)]>>,
     /// Wall-clock duration of the last top-level comp evaluation.
     last_eval_time: Duration,
+    /// Which layers to evaluate (default: all layers).
+    eval_mask: EvalMask,
 }
 
 /// Evaluations [`Evaluator::evaluate_comp_shared`] keeps, one per comp.
@@ -3141,6 +3422,18 @@ impl Evaluator {
     /// and nested pre-comps) for the Render Time column.
     pub fn set_measure_layer_times(&mut self, on: bool) {
         self.measure_layer_times = on;
+    }
+
+    /// Configures which layers are evaluated during composition evaluation.
+    ///
+    /// Defaults to [`EvalMask::All`]. Renderers and playback workers can set
+    /// [`EvalMask::RenderNeeded`] to skip unreferenced hidden or out-of-range
+    /// layers while still evaluating expression-referenced layers on demand.
+    pub fn set_eval_mask(&mut self, mask: EvalMask) {
+        if self.eval_mask != mask {
+            self.eval_mask = mask;
+            self.last.clear();
+        }
     }
 
     /// Per-layer evaluation times from the most recent top-level composition
@@ -3540,6 +3833,9 @@ impl Evaluator {
                 reuse.resize_with(compiled.layers.len(), || None);
                 // Where it is now, if it can be taken as it is.
                 let place = |l: &EvaluatedLayer| {
+                    if l.skipped {
+                        return None;
+                    }
                     let i = *compiled.places.get(&l.path)?;
                     let layer = &compiled.layers[i];
                     let (any, reads_others) = layer.expressions;
@@ -3632,7 +3928,16 @@ impl Evaluator {
         if compiled.has_expressions {
             self.evaluate_with_expressions(stage, compiled, (time, frame), reuse, layer_times)
         } else {
-            compiled.evaluate(time, frame, 0, None, reuse, layer_times)
+            compiled.evaluate(
+                time,
+                frame,
+                0,
+                None,
+                reuse,
+                layer_times,
+                &self.eval_mask,
+                self.samples.as_deref(),
+            )
         }
     }
 
@@ -3651,6 +3956,9 @@ impl Evaluator {
     ) {
         stack.push(comp.clone());
         for (i, layer) in out.layers.iter_mut().enumerate() {
+            if layer.skipped {
+                continue;
+            }
             let (path, layer_time) = (layer.path.clone(), layer.layer_time);
             if let LayerSource::Comp { comp, time, nested } = &mut layer.source
                 && !stack.contains(comp)
@@ -3685,7 +3993,11 @@ impl Evaluator {
         let mut layers = out.layers.iter();
         if layers.any(|l| l.pace == Pace::Playing && l.active && l.visible) {
             out.pace = Pace::Playing;
-        } else if !out.layers.iter().all(|l| l.pace == Pace::Still) {
+        } else if !out
+            .layers
+            .iter()
+            .all(|l| l.pace == Pace::Still || (l.skipped && !l.switches.enabled))
+        {
             out.pace = Pace::Unknown;
         }
         self.evaluate_read_precomps(stage, out, stack, outer, layer_times);
@@ -4048,8 +4360,21 @@ impl Evaluator {
         } else {
             scope
         };
+        let eval_mask = &self.eval_mask;
+        let samples = self.samples.as_deref();
         let (mut out, result) = expr::with_scope(scope, || {
-            expr::with_js(|ctx| compiled.evaluate(time, frame, id, Some(ctx), reuse, layer_times))
+            expr::with_js(|ctx| {
+                compiled.evaluate(
+                    time,
+                    frame,
+                    id,
+                    Some(ctx),
+                    reuse,
+                    layer_times,
+                    eval_mask,
+                    samples,
+                )
+            })
         });
         if let Some(r) = result {
             if let Some(frame) = &mut self.frame_reads {
@@ -5025,6 +5350,289 @@ mod sharing {
                 .find(|(p, _)| *p == slow_layer)
                 .map(|(_, d)| *d),
             Some(slow_time)
+        );
+    }
+
+    #[test]
+    fn render_needed_mask_skips_unreferenced_layers_and_preserves_dependencies() {
+        let mut stage = Stage::new();
+        let author = AuthorId::new("user:test").unwrap();
+        let comp = PrimPath::new("/c").unwrap();
+        let sub_comp = PrimPath::new("/sub").unwrap();
+        let vis = PrimPath::new("/c/layers/vis").unwrap();
+        let hidden_unused = PrimPath::new("/c/layers/hidden_unused").unwrap();
+        let hidden_ctrl = PrimPath::new("/c/layers/hidden_ctrl").unwrap();
+        let hidden_parent = PrimPath::new("/c/layers/hidden_parent").unwrap();
+        let hidden_matte = PrimPath::new("/c/layers/hidden_matte").unwrap();
+        let hidden_fx_src = PrimPath::new("/c/layers/hidden_fx_src").unwrap();
+        let hidden_precomp = PrimPath::new("/c/layers/hidden_precomp").unwrap();
+        let delayed = PrimPath::new("/c/layers/delayed").unwrap();
+        // 6-deep hidden chain (> MAX_DEPTH = 4) read by `vis`.
+        let chain: Vec<PrimPath> = (1..=6)
+            .map(|k| PrimPath::new(&format!("/c/layers/chain_{k}")).unwrap())
+            .collect();
+
+        stage
+            .transact(&author, "setup", |tx| {
+                let create = |tx: &mut bae_model::Transaction<'_>, path: &str, ty| {
+                    tx.apply(Op::CreatePrim {
+                        path: PrimPath::new(path)?,
+                        specifier: Default::default(),
+                        prim_type: Some(ty),
+                        index: None,
+                    })
+                };
+                let set = |tx: &mut bae_model::Transaction<'_>, path: &str, attr: &str, spec| {
+                    tx.apply(Op::SetAttr {
+                        path: PrimPath::new(path)?,
+                        attr: attr.into(),
+                        spec: Some(spec),
+                    })
+                };
+                create(tx, "/c", PrimType::COMP)?;
+                set(
+                    tx,
+                    "/c",
+                    "duration",
+                    AttrSpec::with_value(Value::Time(Time::from_seconds(10.0))),
+                )?;
+                create(tx, "/c/layers", PrimType::FOLDER)?;
+                create(tx, "/sub", PrimType::COMP)?;
+                set(
+                    tx,
+                    "/sub",
+                    "duration",
+                    AttrSpec::with_value(Value::Time(Time::from_seconds(10.0))),
+                )?;
+                create(tx, "/sub/layers", PrimType::FOLDER)?;
+                create(tx, "/sub/layers/inner", PrimType::LAYER)?;
+                set(
+                    tx,
+                    "/sub/layers/inner",
+                    "transform:rotation",
+                    AttrSpec::with_value(Value::Float(42.0)),
+                )?;
+
+                for (path, name, enabled) in [
+                    (vis.as_str(), "vis", true),
+                    (hidden_unused.as_str(), "hidden_unused", false),
+                    (hidden_ctrl.as_str(), "hidden_ctrl", false),
+                    (hidden_parent.as_str(), "hidden_parent", false),
+                    (hidden_matte.as_str(), "hidden_matte", false),
+                    (hidden_fx_src.as_str(), "hidden_fx_src", false),
+                    (hidden_precomp.as_str(), "hidden_precomp", false),
+                    (delayed.as_str(), "delayed", true),
+                ] {
+                    create(tx, path, PrimType::LAYER)?;
+                    set(tx, path, "name", AttrSpec::with_value(Value::String(name.into())))?;
+                    set(tx, path, "enabled", AttrSpec::with_value(Value::Bool(enabled)))?;
+                }
+                for (idx, cp) in chain.iter().enumerate() {
+                    let name = format!("chain_{}", idx + 1);
+                    create(tx, cp.as_str(), PrimType::LAYER)?;
+                    set(
+                        tx,
+                        cp.as_str(),
+                        "name",
+                        AttrSpec::with_value(Value::String(name)),
+                    )?;
+                    set(tx, cp.as_str(), "enabled", AttrSpec::with_value(Value::Bool(false)))?;
+                    let src = if idx + 1 == chain.len() {
+                        "10 + time * 2".to_owned()
+                    } else {
+                        format!("thisComp.layer('chain_{}').transform.rotation + 1", idx + 2)
+                    };
+                    set(
+                        tx,
+                        cp.as_str(),
+                        "transform:rotation",
+                        AttrSpec {
+                            value: Some(Value::Float(0.0)),
+                            expression: Some(bae_model::Expression::new(&src)),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+
+                // `hidden_unused` has a heavy expression that should never execute when skipped.
+                set(
+                    tx,
+                    hidden_unused.as_str(),
+                    "transform:rotation",
+                    AttrSpec {
+                        value: Some(Value::Float(0.0)),
+                        expression: Some(bae_model::Expression::new(
+                            "var s = 0; for (var i = 0; i < 150000; i++) s += i % 5; s + time;",
+                        )),
+                        ..Default::default()
+                    },
+                )?;
+                // `hidden_ctrl` is read by `vis`'s expression.
+                set(
+                    tx,
+                    hidden_ctrl.as_str(),
+                    "transform:rotation",
+                    AttrSpec {
+                        value: Some(Value::Float(0.0)),
+                        expression: Some(bae_model::Expression::new("time * 30 + 5")),
+                        ..Default::default()
+                    },
+                )?;
+                // `hidden_parent` moves `vis`.
+                set(
+                    tx,
+                    hidden_parent.as_str(),
+                    "transform:position",
+                    AttrSpec::with_value(Value::Vec3([250.0, 120.0, 0.0])),
+                )?;
+                // `vis` parents to `hidden_parent`, mattes with `hidden_matte`, has an effect referencing `hidden_fx_src`,
+                // and reads both `hidden_ctrl` and the 6-deep hidden chain.
+                set(
+                    tx,
+                    vis.as_str(),
+                    "parent",
+                    AttrSpec::with_value(Value::PrimRef(hidden_parent.clone())),
+                )?;
+                set(
+                    tx,
+                    vis.as_str(),
+                    "track_matte",
+                    AttrSpec::with_value(Value::Enum("alpha".into())),
+                )?;
+                set(
+                    tx,
+                    vis.as_str(),
+                    "track_matte_layer",
+                    AttrSpec::with_value(Value::PrimRef(hidden_matte.clone())),
+                )?;
+                set(
+                    tx,
+                    vis.as_str(),
+                    "transform:rotation",
+                    AttrSpec {
+                        value: Some(Value::Float(0.0)),
+                        expression: Some(bae_model::Expression::new(
+                            "thisComp.layer('hidden_ctrl').transform.rotation + thisComp.layer('chain_1').transform.rotation",
+                        )),
+                        ..Default::default()
+                    },
+                )?;
+                create(tx, "/c/layers/vis/effects", PrimType::FOLDER)?;
+                create(tx, "/c/layers/vis/effects/fx1", PrimType::EFFECT)?;
+                set(
+                    tx,
+                    "/c/layers/vis/effects/fx1",
+                    "match_name",
+                    AttrSpec::with_value(Value::String("ADBE Displacement Map".into())),
+                )?;
+                set(
+                    tx,
+                    "/c/layers/vis/effects/fx1",
+                    "param:0001",
+                    AttrSpec::with_value(Value::PrimRef(hidden_fx_src.clone())),
+                )?;
+                // `hidden_precomp` points to `/sub` but is disabled & unreferenced.
+                set(
+                    tx,
+                    hidden_precomp.as_str(),
+                    "kind",
+                    AttrSpec::with_value(Value::Enum("precomp".into())),
+                )?;
+                set(
+                    tx,
+                    hidden_precomp.as_str(),
+                    "source",
+                    AttrSpec::with_value(Value::PrimRef(sub_comp.clone())),
+                )?;
+                // `delayed` is only active on [3s, 6s].
+                set(
+                    tx,
+                    delayed.as_str(),
+                    "in_point",
+                    AttrSpec::with_value(Value::Time(Time::from_seconds(3.0))),
+                )?;
+                set(
+                    tx,
+                    delayed.as_str(),
+                    "out_point",
+                    AttrSpec::with_value(Value::Time(Time::from_seconds(6.0))),
+                )?;
+                set(
+                    tx,
+                    delayed.as_str(),
+                    "transform:rotation",
+                    AttrSpec {
+                        value: Some(Value::Float(0.0)),
+                        expression: Some(bae_model::Expression::new("time * 10")),
+                        ..Default::default()
+                    },
+                )?;
+                Ok::<_, bae_model::ModelError>(())
+            })
+            .unwrap();
+
+        let t1 = Time::from_seconds(1.0);
+        let mut full_eval = Evaluator::new();
+        let full = full_eval.evaluate_comp(&stage, &comp, t1).unwrap();
+
+        let mut needed_eval = Evaluator::new();
+        needed_eval.set_measure_layer_times(true);
+        needed_eval.set_eval_mask(EvalMask::RenderNeeded {
+            ignore_solo: false,
+            keep: Vec::new(),
+        });
+        let pruned = needed_eval.evaluate_comp_shared(&stage, &comp, t1).unwrap();
+
+        // Unreferenced hidden & out-of-range layers are skipped and cost 0.
+        assert!(pruned.layer(&hidden_unused).unwrap().skipped);
+        assert!(pruned.layer(&delayed).unwrap().skipped);
+        assert!(pruned.layer(&hidden_precomp).unwrap().skipped);
+        assert!(matches!(
+            pruned.layer(&hidden_precomp).unwrap().source,
+            LayerSource::None
+        ));
+        let unused_time = needed_eval
+            .last_layer_times()
+            .iter()
+            .find(|(p, _)| *p == hidden_unused)
+            .map(|(_, d)| *d)
+            .unwrap();
+        assert_eq!(unused_time, Duration::ZERO);
+
+        // Dependencies (parent, track matte, effect layer param) are NOT skipped.
+        assert!(!pruned.layer(&vis).unwrap().skipped);
+        assert!(!pruned.layer(&hidden_parent).unwrap().skipped);
+        assert!(!pruned.layer(&hidden_matte).unwrap().skipped);
+        assert!(!pruned.layer(&hidden_fx_src).unwrap().skipped);
+
+        // Visible layer matches full evaluation exactly (including lazy read of `hidden_ctrl`,
+        // 6-deep hidden chain > MAX_DEPTH, and parent world matrix).
+        let vis_full = full.layer(&vis).unwrap();
+        let vis_pruned = pruned.layer(&vis).unwrap();
+        assert!((vis_pruned.transform.rotation.z - vis_full.transform.rotation.z).abs() < 1e-9);
+        assert_eq!(vis_pruned.world_matrix, vis_full.world_matrix);
+        // Expected at t=1.0: hidden_ctrl = 35, chain_6 = 12 -> chain_1 = 17, total = 52.
+        assert!((vis_pruned.transform.rotation.z - 52.0).abs() < 1e-9);
+
+        // Stepping into `delayed`'s active range [3s, 6s] must evaluate it freshly.
+        let t4 = Time::from_seconds(4.0);
+        let at4 = needed_eval.evaluate_comp_shared(&stage, &comp, t4).unwrap();
+        let d4 = at4.layer(&delayed).unwrap();
+        assert!(!d4.skipped);
+        assert!((d4.transform.rotation.z - 40.0).abs() < 1e-9);
+
+        // Putting `hidden_unused` into `keep` evaluates it on demand.
+        needed_eval.set_eval_mask(EvalMask::RenderNeeded {
+            ignore_solo: false,
+            keep: vec![hidden_unused.clone()],
+        });
+        let kept = needed_eval.evaluate_comp_shared(&stage, &comp, t1).unwrap();
+        assert!(!kept.layer(&hidden_unused).unwrap().skipped);
+        assert!(
+            (kept.layer(&hidden_unused).unwrap().transform.rotation.z
+                - full.layer(&hidden_unused).unwrap().transform.rotation.z)
+                .abs()
+                < 1e-9
         );
     }
 }

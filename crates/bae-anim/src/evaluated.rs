@@ -133,6 +133,12 @@ pub struct EvaluatedLayer {
     /// of its [`bae_model::SoloGroup`]. Track mattes are still used when invisible; guide layers
     /// are visible here and skipped by the renderer when rendering for output.
     pub visible: bool,
+    /// Skipped by [`crate::EvalMask::RenderNeeded`] because the layer was
+    /// invisible/inactive and unreferenced at this frame (only structural fields
+    /// are populated; expressions, effects, contents and nested pre-comps were
+    /// not evaluated).
+    #[serde(skip)]
+    pub skipped: bool,
     pub switches: LayerSwitches,
     /// Where the layer's pixels come from, with the time to sample them at.
     pub source: LayerSource,

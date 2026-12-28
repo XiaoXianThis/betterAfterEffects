@@ -207,6 +207,10 @@ impl Evaluate {
         let samples = Arc::new(bae_anim::ImageSamples::new());
         let mut eval = Evaluator::new();
         eval.set_image_samples(Some(samples.clone()));
+        eval.set_eval_mask(bae_anim::EvalMask::RenderNeeded {
+            ignore_solo: false,
+            keep: Vec::new(),
+        });
         let mut anim = AnimEvaluator::new(None).with_purpose(RenderPurpose::Preview);
         anim.set_preview_files(scene.files.files.clone());
         let mut engine = RenderEngine::new(gpu.clone(), 0);

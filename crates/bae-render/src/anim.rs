@@ -469,6 +469,10 @@ impl AnimEvaluator {
                 max: MAX_DEPTH,
             });
         }
+        self.inner.set_eval_mask(bae_anim::EvalMask::RenderNeeded {
+            ignore_solo: !self.layer_switches().solo,
+            keep: self.beyond.iter().cloned().collect(),
+        });
         let ec = self
             .inner
             .evaluate_comp(stage, comp, time)

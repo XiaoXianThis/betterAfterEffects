@@ -890,7 +890,11 @@ impl CompositionViewer {
                 .map_or_else(|| s.time(&info.path), |(_, t)| *t)
         };
         if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
-            let overrides = session.lock().live_overrides(cx.stage);
+            let (overrides, selected) = {
+                let s = session.lock();
+                (s.live_overrides(cx.stage), s.selected_layers.clone())
+            };
+            async_eval.set_selected_layers(&info.path, &selected);
             return async_eval.evaluate_comp(cx.stage, &info.path, time, overrides, None, None);
         }
         live_evaluator(&mut self.eval, cx, session)
@@ -2006,6 +2010,8 @@ impl Panel for CompositionViewer {
         // with the live renderer, copied only when drags change it here.
         let (mut comp, eval_time, eval_layer_times) =
             if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                let selected = session.lock().selected_layers.clone();
+                async_eval.set_selected_layers(&info.path, &selected);
                 match async_eval.evaluate_comp(
                     cx.stage,
                     &info.path,
