@@ -50,7 +50,7 @@ pub use effect_params::{
 };
 pub use error::EvalError;
 pub use eval::{
-    AttrOverride, Evaluator, MAX_NESTING, OnlySeen, assumed_end, layer_timing, shown_end,
+    AttrOverride, EvalMask, Evaluator, MAX_NESTING, OnlySeen, assumed_end, layer_timing, shown_end,
 };
 pub use evaluated::{
     AssetInfo, AttrError, Attrs, CameraState, DataRef, EvaluatedComp, EvaluatedEffect,

@@ -70,6 +70,9 @@ struct Engine {
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    /// Fast-path mirror of `SCOPE.as_ref().is_some_and(|s| s.reads.is_some())`,
+    /// avoiding a `RefCell` borrow on every `note_read` when not tracing.
+    static TRACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Engine {
@@ -387,6 +390,7 @@ pub(crate) struct ScopeResult {
 
 /// Install `scope` for the duration of `f` (no-op nesting: an active scope is reused).
 pub(crate) fn with_scope<R>(scope: Scope, f: impl FnOnce() -> R) -> (R, Option<ScopeResult>) {
+    let traced = scope.reads.is_some();
     let installed = SCOPE.with(|s| {
         let mut s = s.borrow_mut();
         if s.is_some() {
@@ -396,10 +400,14 @@ pub(crate) fn with_scope<R>(scope: Scope, f: impl FnOnce() -> R) -> (R, Option<S
             true
         }
     });
+    if installed {
+        TRACING.set(traced);
+    }
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
             if self.0 {
+                TRACING.set(false);
                 SCOPE.with(|s| s.borrow_mut().take());
             }
         }
@@ -856,11 +864,13 @@ fn eval_fast_selector(
         seed: e.seed,
         selector: Some(((index + 1) as f64, total as f64, selector_value)),
         rng: fast::hash(e.seed, index as u32),
+        static_pre: None,
+        is_text_own: false,
     };
     let c = match f.eval(&env)?.0 {
         fast::Out::Nums(c) => c,
         fast::Out::Bool(b) => smallvec::smallvec![f64::from(u8::from(b))],
-        fast::Out::Str(_) => return None,
+        fast::Out::Str(_) | fast::Out::Path(_) => return None,
     };
     if c.is_empty() || c.iter().any(|v| !v.is_finite()) {
         return None;
@@ -1031,11 +1041,18 @@ struct FastEnv<'a, 'b, 'js> {
     selector: Option<(f64, f64, [f64; 3])>,
     /// What `random` is seeded from.
     rng: u32,
+    /// Pre-computed static numeric pre-expression value when `e.base` has no keyframes.
+    static_pre: Option<fast::Nums>,
+    /// Whether `e.base` holds a `TextDocument`.
+    is_text_own: bool,
 }
 
 impl FastEnv<'_, '_, '_> {
     fn sample(&self, ct: Time) -> fast::Nums {
         self.note(Some(ct));
+        if let Some(v) = &self.static_pre {
+            return v.clone();
+        }
         let cx = Cx {
             ct,
             lt: self.layer.timing.layer_time(ct),
@@ -1310,7 +1327,14 @@ impl fast::Env for FastEnv<'_, '_, '_> {
         self.e.base.curve().is_some()
     }
 
+    fn is_tracing(&self) -> bool {
+        TRACING.get()
+    }
+
     fn pre_text(&self, t: f64) -> Option<String> {
+        if !self.is_text_own {
+            return None;
+        }
         let ct = Time::from_seconds(self.grid(t));
         self.note(Some(ct));
         let cx = Cx {
@@ -1405,27 +1429,149 @@ impl fast::Env for FastEnv<'_, '_, '_> {
             }
         }
     }
+
+    fn prop_velocity(&self, p: &fast::PropRef, t: f64) -> Option<(fast::Nums, bool)> {
+        let comp = scope_comp(p.comp)?;
+        vel_of(
+            self.cx.js,
+            &comp,
+            p.comp,
+            p.layer,
+            p.prim_str(),
+            p.attr.as_str(),
+            t,
+            false,
+        )
+    }
+
+    fn own_velocity(&self, t: f64) -> Option<(fast::Nums, bool)> {
+        let comp = scope_comp(self.cx.comp)?;
+        vel_of(
+            self.cx.js,
+            &comp,
+            self.cx.comp,
+            self.cx.layer,
+            self.e.prim.as_str(),
+            &self.e.attr,
+            t,
+            false,
+        )
+    }
+
+    fn is_own_path(&self) -> bool {
+        holds_path(&self.e.base)
+    }
+
+    fn is_prop_path(&self, p: &fast::PropRef) -> bool {
+        let Some(comp) = scope_comp(p.comp) else {
+            return false;
+        };
+        let Some(layer) = comp.layers.get(p.layer) else {
+            return false;
+        };
+        let prim = p.prim_str();
+        layer
+            .find_prop(own(prim, layer), p.attr.as_str())
+            .is_some_and(holds_path)
+    }
+}
+
+/// Forward-difference velocity matching JS `__h.vel`.
+#[allow(clippy::too_many_arguments)]
+fn vel_of(
+    js: Option<&Ctx<'_>>,
+    comp: &CompiledComp,
+    c: usize,
+    li: usize,
+    prim: &str,
+    attr: &str,
+    t: f64,
+    pre: bool,
+) -> Option<(fast::Nums, bool)> {
+    let layer = comp.layers.get(li)?;
+    let prop = layer.find_prop(own(prim, layer), attr)?;
+    note_dependency(c, li);
+    let tick = comp.frame_rate.frame_duration().as_seconds() / 1024.0;
+    let q = (t / tick).round() * tick;
+    let (t0, t1) = (Time::from_seconds(q), Time::from_seconds(q + tick));
+    for ct in [t0, t1] {
+        note_read(|| ExprRead::attr(prim_path(prim, layer), attr, Some(ct)));
+    }
+    let at = |ct: Time| -> Option<fast::Nums> {
+        let cx = Cx {
+            comp: c,
+            layer: li,
+            ct,
+            lt: layer.timing.layer_time(ct),
+            js,
+        };
+        let v = if pre {
+            prop.sample_pre(&cx)
+        } else {
+            prop.sample(&cx)
+        };
+        match v {
+            Value::Bezier(_) | Value::TextDocument(_) | Value::String(_) => None,
+            v => {
+                let shown = match layer.share(own(prim, layer), attr) {
+                    Some(share) => share.shown(v),
+                    None => v,
+                };
+                let mut out = nums(&shown);
+                if flat(layer, own(prim, layer), attr) {
+                    out.truncate(2);
+                }
+                Some(out)
+            }
+        }
+    };
+    let (a, b) = (at(t0)?, at(t1)?);
+    let dt = (t1 - t0).as_seconds();
+    let vel: fast::Nums = a.iter().zip(&b).map(|(a, b)| (b - a) / dt).collect();
+    let settled = match prop {
+        crate::eval::Prop::Static(_) => true,
+        crate::eval::Prop::Curve(_) => false,
+        crate::eval::Prop::Expr(e) if pre => e.base.curve().is_none(),
+        crate::eval::Prop::Expr(e) => e.settled.get(comp.epoch, |_| true).is_some(),
+    };
+    Some((vel, settled))
 }
 
 /// `e` through the fast path, or `None` when JS has to evaluate it.
 fn eval_fast(f: &fast::Fast, cx: &Cx<'_, '_>, e: &ExprProp, pre: &Value) -> Option<(Value, bool)> {
     let comp = scope_comp(cx.comp)?;
     let layer = comp.layers.get(cx.layer)?;
+    let flat = !layer.switches.three_d
+        && e.prim == layer.path
+        && matches!(&*e.attr, tr::POSITION | tr::ANCHOR_POINT | tr::SCALE);
+    let is_text_own = matches!(pre, Value::TextDocument(_));
+    let static_pre = (!is_text_own && e.base.curve().is_none()).then(|| {
+        let mut out = nums(pre);
+        if flat {
+            out.truncate(2);
+        }
+        out
+    });
     let env = FastEnv {
         cx,
         e,
         layer,
         tick: comp.frame_rate.frame_duration().as_seconds() / 1024.0,
-        flat: !layer.switches.three_d
-            && e.prim == layer.path
-            && matches!(&*e.attr, tr::POSITION | tr::ANCHOR_POINT | tr::SCALE),
+        flat,
         seed: e.seed,
         selector: None,
         rng: e.seed,
+        static_pre,
+        is_text_own,
     };
     let (out, steady) = f.eval(&env)?;
     // A result on text, a string elsewhere: as `to_value` takes them.
     let comps = match (out, pre) {
+        (fast::Out::Path(mut path), Value::Bezier(old)) => {
+            path.feather = old.feather.clone();
+            return Some((Value::Bezier(Arc::new(path)), steady));
+        }
+        (fast::Out::Path(_), _) => return None,
         (fast::Out::Str(s), Value::TextDocument(doc)) => {
             let mut doc = doc.clone();
             doc.set_text(&s);
@@ -1447,6 +1593,7 @@ fn eval_fast(f: &fast::Fast, cx: &Cx<'_, '_>, e: &ExprProp, pre: &Value) -> Opti
                     .collect::<Vec<_>>()
                     .join(","),
                 fast::Out::Str(s) => s.to_string(),
+                fast::Out::Path(_) => return None,
             };
             let mut doc = doc.clone();
             doc.set_text(&text);
@@ -2720,7 +2867,11 @@ fn note_untracked() {
 }
 
 /// Record a read of a traced scope (no-op otherwise).
+#[inline]
 pub(crate) fn note_read(read: impl FnOnce() -> ExprRead) {
+    if !TRACING.get() {
+        return;
+    }
     SCOPE.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut()
             && let Some(reads) = &mut s.reads

@@ -538,6 +538,10 @@ impl AnimEvaluator {
                 max: MAX_DEPTH,
             });
         }
+        self.inner.set_eval_mask(bae_anim::EvalMask::RenderNeeded {
+            ignore_solo: !self.layer_switches().solo,
+            keep: self.beyond.iter().cloned().collect(),
+        });
         // (Kept for [`CompEvaluator::evaluate_beyond`], which asks for the same frame again.)
         let ec = match depth {
             0 => self.inner.evaluate_comp_shared(stage, comp, time),
@@ -1683,7 +1687,10 @@ impl CompEvaluator for AnimEvaluator {
         let mut ec = (self.inner.evaluate_comp_shared(stage, comp, time)).map_err(error)?;
         let needed = needed_for(&ec, layer);
         // Left out, as nobody sees it, and here is somebody who does.
-        let unseen = |l: &EvaluatedLayer| matches!(&l.source, LayerSource::Comp { nested: Some(nested), .. } if nested.unseen);
+        let unseen = |l: &EvaluatedLayer| {
+            l.skipped
+                || matches!(&l.source, LayerSource::Comp { nested: Some(nested), .. } if nested.unseen)
+        };
         if ec.layers.iter().zip(&needed).any(|(l, n)| *n && unseen(l)) {
             let whole = (self.inner).evaluate_comp_seeing(stage, comp, time, layer);
             ec = Arc::new(whole.map_err(error)?);

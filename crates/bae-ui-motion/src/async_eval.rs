@@ -59,6 +59,7 @@ struct Request {
     snapshot: PreviewSnapshot,
     samples: Option<Arc<ImageSamples>>,
     watched: Vec<(PrimPath, String)>,
+    keep: Vec<PrimPath>,
     repaint: Option<egui::Context>,
 }
 
@@ -81,6 +82,7 @@ struct State {
     last_timings_by_comp: HashMap<PrimPath, (Duration, Option<LayerEvalTimes>)>,
     last_attrs: HashMap<(PrimPath, String), Value>,
     watched_attrs: HashMap<PrimPath, HashSet<(PrimPath, String)>>,
+    selected_layers: HashMap<PrimPath, Vec<PrimPath>>,
     last_duration: Duration,
     scrubbing: bool,
     last_scrub_enqueue: Option<Instant>,
@@ -126,6 +128,37 @@ impl Default for AsyncEval {
 }
 
 impl AsyncEval {
+    /// Keeps currently selected layers (which may be hidden or inactive) from
+    /// being skipped during UI evaluation so viewer handles and inspectors stay
+    /// accurate. Selecting an already-evaluated visible layer does not
+    /// invalidate the cache.
+    pub(crate) fn set_selected_layers(&self, comp: &PrimPath, layers: &[PrimPath]) {
+        let mut sorted: Vec<PrimPath> = layers.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .selected_layers
+            .get(comp)
+            .is_some_and(|prev| *prev == sorted)
+        {
+            return;
+        }
+        let needs_reeval = state
+            .current
+            .as_ref()
+            .filter(|cur| cur.key.comp == *comp)
+            .is_some_and(|cur| {
+                sorted
+                    .iter()
+                    .any(|p| cur.comp.layer(p).is_some_and(|l| l.skipped))
+            });
+        state.selected_layers.insert(comp.clone(), sorted);
+        if needs_reeval {
+            state.current = None;
+        }
+    }
+
     /// Marks whether the user is actively dragging the timeline playhead.
     /// While scrubbing, inline waiting is disabled and background overlay
     /// re-evaluation is throttled to avoid duplicating `PlaybackWorker` work;
@@ -413,6 +446,11 @@ impl AsyncEval {
             .get(&key.comp)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
+        let keep = state
+            .selected_layers
+            .get(&key.comp)
+            .cloned()
+            .unwrap_or_default();
         if state.scrubbing {
             state.last_scrub_enqueue = Some(Instant::now());
         }
@@ -422,6 +460,7 @@ impl AsyncEval {
             snapshot: PreviewSnapshot::take(stage),
             samples,
             watched,
+            keep,
             repaint,
         });
         self.inner.work_cv.notify_one();
@@ -529,6 +568,10 @@ fn worker_loop(inner: Arc<Inner>) {
         let started = Instant::now();
         evaluator.set_overrides(req.key.overrides.clone());
         evaluator.set_image_samples(req.samples.clone());
+        evaluator.set_eval_mask(bae_anim::EvalMask::RenderNeeded {
+            ignore_solo: false,
+            keep: req.keep.clone(),
+        });
 
         let (result, cancelled) = bae_anim::with_cancel(&inner.epoch, req.epoch, || {
             let comp = evaluator.evaluate_comp_shared(stage, &req.key.comp, req.key.time)?;
@@ -588,6 +631,9 @@ fn worker_loop(inner: Arc<Inner>) {
 /// [`EvaluatedComp`], avoiding a second expression evaluation pass.
 pub(crate) fn value_from_comp(comp: &EvaluatedComp, path: &PrimPath, attr: &str) -> Option<Value> {
     if let Some(layer) = comp.layer(path) {
+        if layer.skipped {
+            return None;
+        }
         let t = &layer.transform;
         let name = attr.strip_prefix("transform:").unwrap_or(attr);
         let v = match name {
@@ -607,6 +653,9 @@ pub(crate) fn value_from_comp(comp: &EvaluatedComp, path: &PrimPath, attr: &str)
         return Some(v);
     }
     for layer in &comp.layers {
+        if layer.skipped {
+            continue;
+        }
         if let Some(effect) = layer.effects.iter().find(|e| e.path == *path)
             && let Some(v) = effect.params.get(attr)
         {
@@ -836,5 +885,53 @@ mod tests {
             async_eval.inner.epoch.load(Ordering::Relaxed) > during_scrub,
             "releasing scrub should immediately enqueue the resting frame"
         );
+    }
+
+    #[test]
+    fn hidden_layer_skipped_until_selected_or_watched() {
+        let (mut stage, comp, layer) = stage_with_expr("time * 45 + 10;");
+        let author = AuthorId::new("user:test").unwrap();
+        stage
+            .transact(&author, "hide", |tx| {
+                tx.apply(bae_model::Op::SetAttr {
+                    path: layer.clone(),
+                    attr: "enabled".into(),
+                    spec: Some(bae_model::AttrSpec::with_value(Value::Bool(false))),
+                })
+            })
+            .unwrap();
+
+        let async_eval = AsyncEval::default();
+        let t = FrameRate::from_fps(30.0).frame_to_time(30); // 1.0 s
+
+        // Unselected hidden layer is skipped by AsyncEval.
+        let mut comp_out = None;
+        for _ in 0..40 {
+            if let Some(c) = async_eval.evaluate_comp(&stage, &comp, t, Vec::new(), None, None)
+                && c.time == t
+            {
+                comp_out = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = comp_out.expect("evaluated comp");
+        assert!(c.layer(&layer).unwrap().skipped);
+
+        // Selecting the hidden layer evaluates it so viewer handles/inspector show its exact value.
+        async_eval.set_selected_layers(&comp, std::slice::from_ref(&layer));
+        let mut selected_out = None;
+        for _ in 0..40 {
+            if let Some(c) = async_eval.evaluate_comp(&stage, &comp, t, Vec::new(), None, None)
+                && c.time == t
+                && !c.layer(&layer).unwrap().skipped
+            {
+                selected_out = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = selected_out.expect("selected hidden layer should be evaluated");
+        assert!((c.layer(&layer).unwrap().transform.rotation.z - 55.0).abs() < 1e-3);
     }
 }
