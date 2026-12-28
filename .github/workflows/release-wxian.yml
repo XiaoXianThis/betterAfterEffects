@@ -144,7 +144,7 @@ jobs:
       matrix:
         include:
           - name: macOS arm64
-            os: macos-latest
+            os: macos-15  # arm64; separate runner pool from macos-latest (macos-26)
             target: aarch64-apple-darwin
           - name: Windows x64
             os: windows-latest
@@ -326,6 +326,10 @@ jobs:
   publish:
     name: publish GitHub Release
     needs: [resolve, build]
+    # Publish as soon as at least one platform succeeds (so a macOS runner queue
+    # outage never blocks Windows releases). Re-running the failed platform job
+    # later automatically appends its package to the same Release and updates SHA256SUMS.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -341,13 +345,34 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and release notes
+      - name: Merge existing assets, generate SHA256SUMS and release notes
         env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
           UPSTREAM_VERSION: ${{ needs.resolve.outputs.upstream_version }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
         run: |
+          mkdir -p dist
+          if ! compgen -G "dist/BAE-*" >/dev/null; then
+            echo "::error::No release packages were produced by any build job."
+            exit 1
+          fi
+
+          # Preserve other platform packages already attached to this Release when backfilling.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mkdir -p existing_dist
+            gh release download "$TAG" --pattern 'BAE-*' --dir existing_dist --clobber 2>/dev/null || true
+            for f in existing_dist/BAE-*; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f")"
+              if [ ! -f "dist/$base" ]; then
+                cp "$f" "dist/$base"
+              fi
+            done
+          fi
+
           ls -lh dist
-          (cd dist && sha256sum BAE-* > SHA256SUMS.txt)
+          (cd dist && LC_ALL=C sha256sum BAE-* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           git fetch --no-tags origin main 2>/dev/null || true
@@ -357,7 +382,16 @@ jobs:
 
           upstream = os.environ["UPSTREAM_VERSION"]
           release = os.environ["RELEASE_VERSION"]
-          checksums = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          dist_dir = pathlib.Path("dist")
+          packages = sorted(p.name for p in dist_dir.glob("BAE-*"))
+          has_win = any(name.endswith("-windows.zip") for name in packages)
+          has_mac = any(name.endswith("-macos.dmg") for name in packages)
+          checksums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+
+          if not has_mac:
+              print("::warning::macOS arm64 package was not built in this run; publishing available assets only.")
+          if not has_win:
+              print("::warning::Windows x64 package was not built in this run; publishing available assets only.")
 
           def git(*args):
               return subprocess.run(
@@ -385,6 +419,25 @@ jobs:
 
           changes = git(*log_args).stdout.strip() or "- (no non-merge commits in range)"
 
+          install_lines = []
+          if has_win:
+              install_lines.append(
+                  f"- **Windows (x64)**：下载 `BAE-{release}-x86_64-windows.zip` 解压运行；若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。"
+              )
+          else:
+              install_lines.append("- **Windows (x64)**：暂未包含在本轮构建中，补跑完成后将自动追加。")
+
+          if has_mac:
+              install_lines.extend([
+                  f"- **macOS (Apple Silicon / arm64)**：下载 `BAE-{release}-aarch64-macos.dmg` 并将 `BAE.app` 拖入「应用程序」。",
+                  "  - 本版本**未经过 Apple 开发者签名与公证**（仅本地 ad-hoc 签名以兼容 Apple Silicon）。首次打开如遇安全提示，请右键 `BAE.app` 选择「打开」，或在「系统设置 → 隐私与安全性」点击「仍要打开」；也可在终端执行：",
+                  "    ```bash",
+                  "    xattr -cr /Applications/BAE.app",
+                  "    ```",
+              ])
+          else:
+              install_lines.append("- **macOS (Apple Silicon / arm64)**：暂未包含在本轮构建中（GitHub 免费 macOS 队列受限），稍后补跑完成后将自动追加至本 Release。")
+
           notes = "\n".join([
               f"# BAE {release}",
               "",
@@ -392,12 +445,7 @@ jobs:
               "",
               "## 安装说明",
               "",
-              f"- **Windows (x64)**：下载 `BAE-{release}-x86_64-windows.zip` 解压运行；若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。",
-              f"- **macOS (Apple Silicon / arm64)**：下载 `BAE-{release}-aarch64-macos.dmg` 并将 `BAE.app` 拖入「应用程序」。",
-              "  - 本版本**未经过 Apple 开发者签名与公证**（仅本地 ad-hoc 签名以兼容 Apple Silicon）。首次打开如遇安全提示，请右键 `BAE.app` 选择「打开」，或在「系统设置 → 隐私与安全性」点击「仍要打开」；也可在终端执行：",
-              "    ```bash",
-              "    xattr -cr /Applications/BAE.app",
-              "    ```",
+              *install_lines,
               "",
               f"## {heading}",
               "",
