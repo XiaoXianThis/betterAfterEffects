@@ -22,9 +22,23 @@ const MAX_STEP_NANOS: f64 = 60.0e9;
 const FREE: u8 = 0;
 const PENDING: u8 = 1;
 
+/// Per-layer CPU encoding/rasterization and GPU execution times for one frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerRenderTime {
+    pub layer: PrimPath,
+    pub cpu: Duration,
+    pub gpu: Duration,
+}
+
+impl LayerRenderTime {
+    pub fn total(&self) -> Duration {
+        self.cpu + self.gpu
+    }
+}
+
 /// Callback invoked when GPU timestamps finish reading back for a frame, with
-/// the composition path and combined CPU + GPU render times per top-level layer.
-pub type LayerTimesCallback = Arc<dyn Fn(&PrimPath, &[(PrimPath, Duration)]) + Send + Sync>;
+/// the composition path and per-layer CPU + GPU render breakdowns.
+pub type LayerTimesCallback = Arc<dyn Fn(&PrimPath, &[LayerRenderTime]) + Send + Sync>;
 
 /// Which top-level layer(s) a render-graph step's time belongs to.
 #[derive(Clone, Debug)]
@@ -72,15 +86,29 @@ fn add_layer_time(out: &mut Vec<(PrimPath, Duration)>, layer: &PrimPath, time: D
     }
 }
 
-/// Combines per-layer CPU work and GPU execution time without dropping layers
-/// that only appeared in one of the two lists.
-pub(crate) fn merge_layer_times(
+/// Combines per-layer CPU work and GPU execution time into structured entries
+/// without dropping layers that only appeared in one of the two lists.
+pub(crate) fn merge_layer_breakdown(
     cpu: &[(PrimPath, Duration)],
     gpu: &[(PrimPath, Duration)],
-) -> Vec<(PrimPath, Duration)> {
-    let mut out = cpu.to_vec();
+) -> Vec<LayerRenderTime> {
+    let mut out: Vec<LayerRenderTime> = cpu
+        .iter()
+        .map(|(layer, time)| LayerRenderTime {
+            layer: layer.clone(),
+            cpu: *time,
+            gpu: Duration::ZERO,
+        })
+        .collect();
     for (layer, time) in gpu {
-        add_layer_time(&mut out, layer, *time);
+        match out.iter_mut().find(|entry| &entry.layer == layer) {
+            Some(entry) => entry.gpu += *time,
+            None => out.push(LayerRenderTime {
+                layer: layer.clone(),
+                cpu: Duration::ZERO,
+                gpu: *time,
+            }),
+        }
     }
     out
 }
@@ -91,8 +119,8 @@ pub(crate) struct GpuLayerSample {
     pub comp: PrimPath,
     /// Pure GPU execution time per layer from hardware timestamp queries.
     pub gpu: Vec<(PrimPath, Duration)>,
-    /// Combined CPU encoding/plugin time + GPU execution time per layer.
-    pub total: Vec<(PrimPath, Duration)>,
+    /// Per-layer CPU encoding/plugin + GPU execution breakdown.
+    pub breakdown: Vec<LayerRenderTime>,
 }
 
 /// Resources for pass-boundary timestamping on devices without
@@ -505,8 +533,12 @@ impl GpuTimer {
                                 };
                                 add_step_time(&mut gpu, owner, dur);
                             }
-                            let total = merge_layer_times(&cpu_times, &gpu);
-                            GpuLayerSample { comp, gpu, total }
+                            let breakdown = merge_layer_breakdown(&cpu_times, &gpu);
+                            GpuLayerSample {
+                                comp,
+                                gpu,
+                                breakdown,
+                            }
                         })
                     } else {
                         None
@@ -523,7 +555,7 @@ impl GpuTimer {
                             }
                         };
                         if let Some(cb) = callback {
-                            cb(&sample.comp, &sample.total);
+                            cb(&sample.comp, &sample.breakdown);
                         }
                         if stored {
                             bae_gpu::warm_up::request_redraw();

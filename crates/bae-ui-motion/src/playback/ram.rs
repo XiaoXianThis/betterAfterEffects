@@ -2,13 +2,13 @@
 //! workers. The timeline and the UI thread only look up keys and show textures.
 
 use super::{Picture, RenderTiming, Slot, Spares};
+use crate::frame_cost::{EvalBreakdown, LayerEvalTiming};
 use bae_gpu::transfer::{self, ImageData, TextureRegion};
 use bae_gpu::{GpuContext, GpuError, viewport::ViewportTextureRegistry, wgpu};
 use bae_render::{GpuImage, IRect, ImageAlpha, OutputTarget};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 /// A frame's pixels, given back to the system on a thread of their own: that
 /// takes Windows milliseconds for each 4K frame, and a smaller budget drops
@@ -72,8 +72,8 @@ pub(super) struct RamFrame {
     channels: Option<Arc<crate::gpu_preview::ChannelFrame>>,
     // Scopes sample the working-space image before the display transform.
     working: Option<(ImageData, ImageAlpha, f64, IRect)>,
-    eval_time: Duration,
-    eval_layer_times: Arc<[(bae_model::PrimPath, Duration)]>,
+    eval_breakdown: EvalBreakdown,
+    eval_layer_times: Arc<[LayerEvalTiming]>,
     render_timing: Arc<RenderTiming>,
 }
 
@@ -183,7 +183,7 @@ impl Pending {
                 errors: slot.errors.clone(),
                 channels: slot.channels.clone(),
                 working,
-                eval_time: slot.eval_time,
+                eval_breakdown: slot.eval_breakdown,
                 eval_layer_times: slot.eval_layer_times.clone(),
                 render_timing: slot.render_timing.clone(),
             }),
@@ -209,7 +209,7 @@ impl RamFrame {
             errors: slot.errors.clone(),
             channels: None,
             working: None,
-            eval_time: slot.eval_time,
+            eval_breakdown: slot.eval_breakdown,
             eval_layer_times: slot.eval_layer_times.clone(),
             render_timing: slot.render_timing.clone(),
         }
@@ -234,7 +234,7 @@ impl RamFrame {
             time,
             errors: self.errors.clone(),
             same_as: None,
-            eval_time: self.eval_time,
+            eval_breakdown: self.eval_breakdown,
             eval_layer_times: self.eval_layer_times.clone(),
             picture,
         })

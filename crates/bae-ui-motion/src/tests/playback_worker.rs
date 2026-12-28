@@ -2091,7 +2091,7 @@ fn auto_drop_frames_caches_ram_and_replays_per_frame_timings() {
                     if actual == time {
                         let timing_ready = !wait_timing
                             || preview.playback.shown_timing().is_some_and(|t| {
-                                t.frame_time.is_some() && t.render_layer_times.is_some()
+                                t.frame_breakdown.is_some() && t.render_layer_times.is_some()
                             });
                         if timing_ready {
                             return;
@@ -2283,5 +2283,135 @@ fn auto_drop_frames_slow_60fps_never_livelocks_and_displays_frames() {
     assert!(
         displayed.windows(2).all(|w| w[1] > w[0]),
         "displayed frames must advance monotonically: {displayed:?}"
+    );
+}
+
+/// End-to-end multi-lane GPU verification of Predictive Lead + Adaptive Stride:
+/// simulates a heavy 60 fps comp (80 ms single-lane CPU eval + 5 ms GPU render)
+/// where tail-chasing would drop ~2/3 of frames and lag 5+ frames behind audio.
+/// With predictive lead + adaptive stride across parallel lanes, steady-state
+/// frames must land on time (low A/V lag) with high multi-lane throughput.
+#[test]
+fn predictive_lead_delivers_high_throughput_and_low_av_lag() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, _shape) = h.comp_with_layers();
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": solid,
+            "attr": "transform:rotation",
+            "source": "time * 180"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut worker = PlaybackPreview::new(gpu.clone(), registry.clone());
+    worker.set_auto_drop_frames(true);
+    let rate = FrameRate::FPS_60;
+    let total_frames = 360;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(total_frames));
+
+    // Warm frame 0 (parked) before playback starts, matching real usage where
+    // the user opens a comp, sees frame 0, then presses Space.
+    let parked_range = TimeRange::new(Time::ZERO, rate.frame_duration());
+    let warm_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < warm_deadline {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        if worker
+            .poll(
+                &h.stage,
+                &h.resources,
+                &path,
+                Time::ZERO,
+                rate,
+                parked_range,
+                false,
+                0,
+                [1; 2],
+                false,
+                &h.ctx,
+            )
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Now simulate a heavy 60 fps comp: 80 ms CPU eval + 5 ms render (~5.1
+    // frames single-frame latency; 3 lanes can sustain ~30 fps on stride 2).
+    worker.slow_down_cpu(Duration::from_millis(80));
+    worker.slow_down(Duration::from_millis(5));
+
+    let start = Instant::now();
+    // (requested_frame, displayed_frame) whenever a brand-new frame reaches the screen.
+    let mut arrivals: Vec<(i64, i64)> = Vec::new();
+    let mut last_actual: Option<Time> = None;
+    while start.elapsed() < Duration::from_millis(1600) {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        let elapsed_frames = (start.elapsed().as_secs_f64() * 60.0) as i64 % total_frames;
+        let time = rate.frame_to_time(elapsed_frames);
+        if let Some((_, actual, _)) = worker.poll(
+            &h.stage,
+            &h.resources,
+            &path,
+            time,
+            rate,
+            range,
+            true,
+            0,
+            [1; 2],
+            false,
+            &h.ctx,
+        ) && last_actual != Some(actual)
+        {
+            last_actual = Some(actual);
+            let actual_frame = rate.time_to_frame(actual);
+            arrivals.push((elapsed_frames, actual_frame));
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    // Inspect steady-state frames after the initial 400 ms startup/warm-up window.
+    let steady: Vec<(i64, i64)> = arrivals
+        .iter()
+        .copied()
+        .filter(|&(req, _)| req >= 24)
+        .collect();
+    let steady_lags: Vec<i64> = steady.iter().map(|&(req, got)| req - got).collect();
+    let avg_lag = if steady_lags.is_empty() {
+        999.0
+    } else {
+        steady_lags.iter().sum::<i64>() as f64 / steady_lags.len() as f64
+    };
+    eprintln!(
+        "predictive_lead E2E: total_displayed={} steady={} avg_lag={avg_lag:.2}f lags={steady_lags:?} rendered={} prepared={}",
+        arrivals.len(),
+        steady.len(),
+        worker.frames_rendered(),
+        worker.frames_prepared(),
+    );
+    assert!(
+        steady.len() >= 12,
+        "steady-state throughput over ~1.2s must achieve multi-lane FPS (>=10 fps even under CI load), got {} steady frames: {arrivals:?}",
+        steady.len()
+    );
+    assert!(
+        avg_lag <= 2.5,
+        "predictive lead must keep steady-state A/V lag near zero (<= 2.5 frames), got avg_lag={avg_lag:.2}f lags={steady_lags:?}"
+    );
+    assert!(
+        arrivals.windows(2).all(|w| w[1].1 >= w[0].1),
+        "displayed frames must advance monotonically: {arrivals:?}"
     );
 }

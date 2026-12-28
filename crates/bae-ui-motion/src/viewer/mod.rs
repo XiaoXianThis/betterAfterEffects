@@ -1559,7 +1559,9 @@ impl Panel for CompositionViewer {
         if let Some(g) = self.gpu.as_ref() {
             let cost = g.take_cost();
             if let Some(c) = cost {
-                session.lock().frame_render_time = Some(c.total());
+                let mut s = session.lock();
+                s.frame_render_time = Some(c.total());
+                s.frame_timing = Some(c.breakdown);
             }
             self.adaptive.observe(&info.path, cost);
         }

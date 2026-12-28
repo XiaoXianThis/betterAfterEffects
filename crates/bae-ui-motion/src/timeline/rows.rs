@@ -659,16 +659,52 @@ impl TimelinePanel {
                     }
                 }
                 if cols.on_screen(Column::RenderTime) {
-                    let elapsed = session.lock().layer_times.get(layer).copied();
+                    let (elapsed, breakdown, frame_total) = {
+                        let s = session.lock();
+                        (
+                            s.layer_times.get(layer).copied(),
+                            s.layer_timing_breakdowns.get(layer).copied(),
+                            s.frame_render_time,
+                        )
+                    };
                     let text = elapsed.map_or_else(|| "—".into(), format_layer_render_time);
+                    let cell = cols.cell(Column::RenderTime, rect);
+                    let rt_resp = if elapsed.is_some() {
+                        let r = ui
+                            .interact(cell, rid("render_time"), Sense::click())
+                            .labeled_value(egui::WidgetType::Button, tr("Render Time"), &text)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if r.hovered() {
+                            ui.painter().rect_filled(cell.shrink(1.0), 3.0, color::ROW);
+                        }
+                        Some(r)
+                    } else {
+                        None
+                    };
                     widgets::clipped_text(
                         ui.painter(),
                         pos2(l + cols.x(Column::RenderTime) + 3.0, cy),
                         &text,
                         theme::small(),
-                        color::TEXT,
+                        if rt_resp.as_ref().is_some_and(egui::Response::hovered) {
+                            color::TEXT_STRONG
+                        } else {
+                            color::TEXT
+                        },
                         cols.width(Column::RenderTime) - 6.0,
                     );
+                    if let (Some(elapsed), Some(resp)) = (elapsed, rt_resp.as_ref()) {
+                        let layer_name = query::display_name_of(stage, layer);
+                        timing_popover::show_layer_breakdown(
+                            ui,
+                            resp,
+                            layer,
+                            &layer_name,
+                            frame_total,
+                            elapsed,
+                            breakdown,
+                        );
+                    }
                 }
                 #[cfg(test)]
                 self.last_in_out.push((

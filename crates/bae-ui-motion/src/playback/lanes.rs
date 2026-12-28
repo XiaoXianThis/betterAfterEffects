@@ -258,16 +258,36 @@ impl Evaluate {
         &mut self,
         stage: &Stage,
         time: Time,
-    ) -> Result<(bae_anim::EvaluatedComp, bae_render::RenderComp, FrameReads), String> {
+    ) -> Result<
+        (
+            bae_anim::EvaluatedComp,
+            bae_render::RenderComp,
+            FrameReads,
+            crate::frame_cost::EvalBreakdown,
+        ),
+        String,
+    > {
+        let eval_started = Instant::now();
         let (comp, mut reads) = self
             .eval
             .evaluate_comp_traced(stage, &self.scene.key.path, time)
             .map_err(|e| e.to_string())?;
+        let main_eval = eval_started.elapsed();
+        let conv_started = Instant::now();
         let rc = self
             .anim
             .convert_traced(stage, &comp, &mut reads)
             .map_err(|e| e.to_string())?;
-        Ok((comp, rc, reads))
+        let conv_total = conv_started.elapsed();
+        let shutter_eval = self.anim.last_shutter_eval_time().min(conv_total);
+        let prep = conv_total.saturating_sub(shutter_eval);
+        let breakdown = crate::frame_cost::EvalBreakdown {
+            eval: main_eval,
+            shutter_eval,
+            shutter_samples: self.anim.last_shutter_samples(),
+            prep,
+        };
+        Ok((comp, rc, reads, breakdown))
     }
 
     fn frame(
@@ -280,8 +300,9 @@ impl Evaluate {
     ) -> Result<Job, String> {
         let stage = &version.stage;
         self.eval.set_measure_layer_times(measure);
+        self.anim.set_measure_layer_times(measure);
         let (started, had) = (Instant::now(), bae_platform::process::thread_cpu_time());
-        let (mut comp, mut rc, mut reads) = self.evaluate(stage, time)?;
+        let (mut comp, mut rc, mut reads, mut eval_breakdown) = self.evaluate(stage, time)?;
         let mut eval_time = started.elapsed();
         self.share = had
             .zip(bae_platform::process::thread_cpu_time())
@@ -305,11 +326,25 @@ impl Evaluate {
                 .and_then(|()| sampler.renderer.wait_samples(&self.samples))
                 .map_err(|e| e.to_string())?;
             let reeval = Instant::now();
-            (comp, rc, reads) = self.evaluate(stage, time)?;
+            let extra;
+            (comp, rc, reads, extra) = self.evaluate(stage, time)?;
             eval_time += reeval.elapsed();
+            eval_breakdown.eval += extra.eval;
+            eval_breakdown.shutter_eval += extra.shutter_eval;
+            eval_breakdown.shutter_samples =
+                eval_breakdown.shutter_samples.max(extra.shutter_samples);
+            eval_breakdown.prep += extra.prep;
+        }
+        // Keep `eval_breakdown.total()` aligned with wall-clock `eval_time`.
+        if let Some(remainder) = eval_time.checked_sub(eval_breakdown.total()) {
+            eval_breakdown.prep += remainder;
         }
         let eval_layer_times = if measure {
-            self.eval.last_layer_times().to_vec()
+            combine_eval_layer_timings(
+                self.eval.last_layer_times(),
+                self.anim.last_shutter_layer_times(),
+                self.anim.last_prep_layer_times(),
+            )
         } else {
             Vec::new()
         };
@@ -327,7 +362,7 @@ impl Evaluate {
             } else {
                 reads
             },
-            eval_time,
+            eval_breakdown,
             plan_time: Duration::ZERO,
             eval_layer_times,
         })
@@ -340,7 +375,7 @@ impl Evaluate {
         for &time in soon {
             let version = (self.scene.key.revision, comp_id(&self.scene.key.path));
             let first = shared.looked.lock().unwrap().first(version, time);
-            if first && let Ok((_, comp, _)) = self.evaluate(stage, time) {
+            if first && let Ok((_, comp, _, _)) = self.evaluate(stage, time) {
                 let [x, y] = self.scene.key.resolution;
                 let resolution = bae_render::Resolution::Custom(x.min(y));
                 // (Backwards, or once around.)
@@ -500,6 +535,7 @@ impl Lanes {
         let knows = |i: &usize| self.list[*i].knows.load(Ordering::Relaxed) == comp;
         let warm = loads().filter(|(_, i)| knows(i)).min();
         match (warm, loads().min()) {
+            (Some((0, i)), _) => i,
             (Some((load, i)), _) if soon && load < DEPTH => i,
             (_, Some((0, i))) => i,
             (_, Some((_, i))) if self.list.len() == count => i,
@@ -720,11 +756,15 @@ fn run_lane(
             if !cancelled {
                 match prepared {
                     Ok(Some(planned)) => {
-                        if let Some((busy, passed)) = local.share {
+                        let eval_took = started.elapsed();
+                        if local.share.is_some() || knew {
                             let mut state = shared.state.lock().unwrap();
-                            state.worked.push((busy, passed));
+                            if let Some((busy, passed)) = local.share {
+                                state.worked.push((busy, passed));
+                            }
                             if knew {
-                                state.work = Some((comp, started.elapsed()));
+                                state.work = Some((comp, eval_took));
+                                state.record_eval(comp, eval_took);
                             }
                         }
                         tracing::debug!(
@@ -787,7 +827,7 @@ pub(super) fn worker(
     loop {
         // Since when there is nothing to do.
         let mut quiet: Option<Instant> = None;
-        let (epoch, scene, time, stride, cached, show, urgent, count, until) = {
+        let (epoch, scene, time, stride, cached, show, predictive, urgent, count, until) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.shutdown || gpu.is_lost() {
@@ -822,8 +862,9 @@ pub(super) fn worker(
                 state.ahead = ahead.iter().map(|c| c.time).collect();
                 let urgent = state.demand.as_ref().is_some_and(|d| d.idle.is_none());
                 let scrubbing = shared.scrubbing.load(Ordering::Relaxed);
-                match state.next_frame(scrubbing) {
-                    Work::Render(scene, time, stride) => {
+                let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
+                match state.next_frame(scrubbing, auto_drop) {
+                    Work::Render(scene, time, stride, predictive) => {
                         state.queued.push(time);
                         let cached = state.cache.ram.get(&scene.key.frame(time)).cloned();
                         break (
@@ -833,6 +874,7 @@ pub(super) fn worker(
                             stride,
                             cached,
                             true,
+                            predictive,
                             urgent,
                             state.lanes,
                             0,
@@ -846,6 +888,7 @@ pub(super) fn worker(
                             time,
                             stride,
                             None,
+                            false,
                             false,
                             urgent,
                             state.lanes,
@@ -947,7 +990,17 @@ pub(super) fn worker(
                 continue;
             }
         };
-        let mut coming = lanes.prepare(count, version, time, stride, epoch, urgent, show);
+        // Predictive frames target future ticks, so fan them across all lanes
+        // immediately (`soon = false`) rather than piling them onto one warm lane.
+        let mut coming = lanes.prepare(
+            count,
+            version,
+            time,
+            stride,
+            epoch,
+            urgent,
+            show && !predictive,
+        );
         if !show {
             coming.until = until;
             ahead.push(coming);

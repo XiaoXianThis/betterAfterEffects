@@ -654,15 +654,15 @@ pub(crate) fn execute(
         node.kind
             .for_each_input(|id| late[index] |= late[id.index()]);
         // Depth of field waiting for its batch: encoded before its readers.
-        if let Some((_, pair, out_tex)) = open_gpu_span.take()
-            && let Some(t) = gpu_timer.as_deref()
-        {
-            t.end_step(&mut encoder, pair, out_tex.as_ref());
-        }
         if !ctx.dof_batch.is_empty() {
             let mut reads = false;
             steps::for_each_read(graph, step, |id| reads |= ctx.dof_waiting[id.index()]);
             if reads {
+                if let Some((_, pair, out_tex)) = open_gpu_span.take()
+                    && let Some(t) = gpu_timer.as_deref()
+                {
+                    t.end_step(&mut encoder, pair, out_tex.as_ref());
+                }
                 ctx.flush_dof(&mut encoder, format);
             }
         }

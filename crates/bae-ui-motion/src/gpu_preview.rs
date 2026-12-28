@@ -649,11 +649,10 @@ pub(crate) struct GpuPreview {
     cost: crate::frame_cost::FrameCost,
     /// Most recent composition evaluation time from `AsyncEval` / `Evaluator`.
     last_eval_time: std::time::Duration,
-    /// Most recent per-layer evaluation times (expressions, curves, pre-comps) by comp.
-    eval_layer_times: HashMap<bae_model::PrimPath, Vec<(bae_model::PrimPath, std::time::Duration)>>,
+    /// Most recent per-layer evaluation times (expressions, shutter, prep) by comp.
+    eval_layer_times: HashMap<bae_model::PrimPath, Vec<crate::frame_cost::LayerEvalTiming>>,
     /// Most recent per-layer render times (CPU + GPU) by comp.
-    render_layer_times:
-        HashMap<bae_model::PrimPath, Vec<(bae_model::PrimPath, std::time::Duration)>>,
+    render_layer_times: HashMap<bae_model::PrimPath, Vec<bae_render::LayerRenderTime>>,
     /// When the viewer renderer last drew a frame, and whether it keeps the
     /// frame's working textures for the next one
     /// ([`bae_render::Renderer::set_continuous_preview`]): frames drawn one after
@@ -1176,9 +1175,21 @@ impl GpuPreview {
                 let times = self
                     .engine
                     .renderer
-                    .poll_layer_times()
+                    .poll_layer_render_times()
                     .filter(|(c, _)| *c == comp)
-                    .map_or(times, |(_, t)| t);
+                    .map_or_else(
+                        || {
+                            times
+                                .into_iter()
+                                .map(|(layer, cpu)| bae_render::LayerRenderTime {
+                                    layer,
+                                    cpu,
+                                    gpu: std::time::Duration::ZERO,
+                                })
+                                .collect()
+                        },
+                        |(_, t)| t,
+                    );
                 self.render_layer_times.insert(comp.clone(), times);
                 self.publish_layer_times(resources, &comp);
             }
@@ -1670,13 +1681,31 @@ impl GpuPreview {
         self.last_eval_time = eval_time;
         self.playback.set_measure_layer_times(measure);
         let mut changed = false;
-        if let Some(layers) = eval_layer_times
-            && self.eval_layer_times.get(comp).map(Vec::as_slice) != Some(layers)
-        {
-            self.eval_layer_times.insert(comp.clone(), layers.to_vec());
-            changed = true;
+        if let Some(layers) = eval_layer_times {
+            let structured: Vec<crate::frame_cost::LayerEvalTiming> = layers
+                .iter()
+                .map(|(layer, eval)| crate::frame_cost::LayerEvalTiming {
+                    layer: layer.clone(),
+                    eval: *eval,
+                    shutter_eval: std::time::Duration::ZERO,
+                    prep: std::time::Duration::ZERO,
+                })
+                .collect();
+            // Do not clobber richer playback shutter/prep timings when only
+            // main-frame AsyncEval reported for the same comp.
+            let has_richer = self.eval_layer_times.get(comp).is_some_and(|existing| {
+                existing
+                    .iter()
+                    .any(|e| !e.shutter_eval.is_zero() || !e.prep.is_zero())
+            });
+            if !has_richer
+                && self.eval_layer_times.get(comp).map(Vec::as_slice) != Some(structured.as_slice())
+            {
+                self.eval_layer_times.insert(comp.clone(), structured);
+                changed = true;
+            }
         }
-        if let Some((timed_comp, times)) = self.engine.renderer.poll_layer_times() {
+        if let Some((timed_comp, times)) = self.engine.renderer.poll_layer_render_times() {
             self.render_layer_times.insert(timed_comp.clone(), times);
             if measure {
                 self.publish_layer_times(resources, &timed_comp);
@@ -1688,7 +1717,7 @@ impl GpuPreview {
         if let Some((timed_comp, eval_times, render_times)) = self.playback.take_layer_times() {
             self.render_layer_times
                 .insert(timed_comp.clone(), render_times);
-            if !self.eval_layer_times.contains_key(&timed_comp) && !eval_times.is_empty() {
+            if !eval_times.is_empty() {
                 self.eval_layer_times.insert(timed_comp.clone(), eval_times);
             }
             if measure {
@@ -1732,10 +1761,12 @@ impl GpuPreview {
         if shown.comp != *comp {
             return;
         }
-        if let Some(frame_time) = shown.frame_time
+        if let Some(breakdown) = shown.frame_breakdown
             && let Some(session) = resources.get::<crate::session::SharedSession>()
         {
-            session.lock().frame_render_time = Some(frame_time);
+            let mut s = session.lock();
+            s.frame_render_time = Some(breakdown.total());
+            s.frame_timing = Some(breakdown);
         }
         if !measure {
             return;
@@ -1778,13 +1809,18 @@ impl GpuPreview {
             .get(comp)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let merged = merge_eval_and_render(eval, render);
+        let merged = merge_eval_and_render_breakdown(eval, render);
         if merged.is_empty() {
             return;
         }
         let mut s = session.lock();
         s.layer_times.retain(|layer, _| !comp.is_prefix_of(layer));
-        s.layer_times.extend(merged);
+        s.layer_timing_breakdowns
+            .retain(|layer, _| !comp.is_prefix_of(layer));
+        for (layer, breakdown) in merged {
+            s.layer_times.insert(layer.clone(), breakdown.total());
+            s.layer_timing_breakdowns.insert(layer, breakdown);
+        }
     }
 
     /// Once the background renderer has restored the project, the live
@@ -2695,22 +2731,72 @@ mod frames_tests {
     }
 }
 
-/// Combines per-layer animation/expression evaluation times with per-layer
-/// CPU + GPU render times. Non-rendered layers (e.g. Null/Camera layers with
-/// expressions) are included when their evaluation took at least 10 µs (0.01 ms)
-/// or when no render entries exist.
+/// Combines per-layer animation/expression/shutter/prep evaluation times with
+/// per-layer CPU + GPU render times into structured breakdowns. Non-rendered
+/// layers (e.g. Null/Camera layers with expressions) are included when their
+/// evaluation took at least 10 µs (0.01 ms) or when no render entries exist.
+pub(super) fn merge_eval_and_render_breakdown(
+    eval: &[crate::frame_cost::LayerEvalTiming],
+    render: &[bae_render::LayerRenderTime],
+) -> Vec<(bae_model::PrimPath, crate::frame_cost::LayerTimingBreakdown)> {
+    const MIN_NON_RENDERED_EVAL: std::time::Duration = std::time::Duration::from_micros(10);
+    let mut out: Vec<(bae_model::PrimPath, crate::frame_cost::LayerTimingBreakdown)> = render
+        .iter()
+        .map(|entry| {
+            (
+                entry.layer.clone(),
+                crate::frame_cost::LayerTimingBreakdown {
+                    render_cpu: entry.cpu,
+                    render_gpu: entry.gpu,
+                    ..crate::frame_cost::LayerTimingBreakdown::default()
+                },
+            )
+        })
+        .collect();
+    for ev in eval {
+        if let Some((_, b)) = out.iter_mut().find(|(p, _)| *p == ev.layer) {
+            b.eval += ev.eval;
+            b.shutter_eval += ev.shutter_eval;
+            b.prep += ev.prep;
+        } else if render.is_empty() || ev.total() >= MIN_NON_RENDERED_EVAL {
+            out.push((
+                ev.layer.clone(),
+                crate::frame_cost::LayerTimingBreakdown {
+                    eval: ev.eval,
+                    shutter_eval: ev.shutter_eval,
+                    prep: ev.prep,
+                    ..crate::frame_cost::LayerTimingBreakdown::default()
+                },
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub(super) fn merge_eval_and_render(
     eval: &[(bae_model::PrimPath, std::time::Duration)],
     render: &[(bae_model::PrimPath, std::time::Duration)],
 ) -> Vec<(bae_model::PrimPath, std::time::Duration)> {
-    const MIN_NON_RENDERED_EVAL: std::time::Duration = std::time::Duration::from_micros(10);
-    let mut out = render.to_vec();
-    for (layer, eval_time) in eval {
-        if let Some((_, total)) = out.iter_mut().find(|(p, _)| p == layer) {
-            *total += *eval_time;
-        } else if render.is_empty() || *eval_time >= MIN_NON_RENDERED_EVAL {
-            out.push((layer.clone(), *eval_time));
-        }
-    }
-    out
+    let eval_structured: Vec<crate::frame_cost::LayerEvalTiming> = eval
+        .iter()
+        .map(|(layer, d)| crate::frame_cost::LayerEvalTiming {
+            layer: layer.clone(),
+            eval: *d,
+            shutter_eval: std::time::Duration::ZERO,
+            prep: std::time::Duration::ZERO,
+        })
+        .collect();
+    let render_structured: Vec<bae_render::LayerRenderTime> = render
+        .iter()
+        .map(|(layer, d)| bae_render::LayerRenderTime {
+            layer: layer.clone(),
+            cpu: std::time::Duration::ZERO,
+            gpu: *d,
+        })
+        .collect();
+    merge_eval_and_render_breakdown(&eval_structured, &render_structured)
+        .into_iter()
+        .map(|(l, b)| (l, b.total()))
+        .collect()
 }

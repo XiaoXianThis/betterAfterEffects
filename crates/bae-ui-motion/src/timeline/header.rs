@@ -815,12 +815,15 @@ impl TimelinePanel {
         &mut self,
         ui: &Ui,
         foot: Rect,
+        stage: &Stage,
         info: &CompInfo,
         axis: &TimeAxis,
         now: Time,
         graph_left: f32,
         switches_x: Option<f32>,
         render_time: Option<std::time::Duration>,
+        frame_timing: Option<crate::frame_cost::FrameTimingBreakdown>,
+        layer_breakdowns: &HashMap<PrimPath, crate::frame_cost::LayerTimingBreakdown>,
     ) {
         ui.painter().rect_filled(foot, 0.0, color::PANEL);
         ui.painter().rect_filled(
@@ -890,10 +893,11 @@ impl TimelinePanel {
             }
         }
         // Frame Render Time: the viewer's last rendered frame (AE: green ms).
+        // Clickable to open a detailed per-stage timing breakdown popover.
         let p = ui.painter().with_clip_rect(foot);
         let label_x = foot.left() + 106.0;
         let label = tr("Frame Render Time:");
-        let r = p.text(
+        let r_label = p.text(
             pos2(label_x, mid),
             Align2::LEFT_CENTER,
             label,
@@ -901,17 +905,43 @@ impl TimelinePanel {
             color::TEXT,
         );
         let value_text = format_frame_render_time(render_time);
+        let val_color = render_time_color(if theme::is_light() {
+            theme::Appearance::Light
+        } else {
+            theme::appearance()
+        });
         let r = p.text(
-            pos2(r.right() + 9.0, mid),
+            pos2(r_label.right() + 9.0, mid),
             Align2::LEFT_CENTER,
-            value_text,
+            &value_text,
             theme::body(),
             // A light skin needs the dark green as much as the Light theme.
-            render_time_color(if theme::is_light() {
-                theme::Appearance::Light
-            } else {
-                theme::appearance()
-            }),
+            val_color,
+        );
+        let hit = Rect::from_min_max(
+            pos2(r_label.left() - 2.0, foot.top() + 2.0),
+            pos2(r.right() + 4.0, foot.bottom() - 1.0),
+        );
+        let rt_resp = ui
+            .interact(hit, ui.id().with("frame_render_time_btn"), Sense::click())
+            .labeled_value(egui::WidgetType::Button, label, &value_text)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if rt_resp.hovered() {
+            p.hline(
+                r.left()..=r.right(),
+                r.bottom() + 1.0,
+                Stroke::new(1.0, val_color),
+            );
+        }
+        timing_popover::show_frame_breakdown(
+            ui,
+            &rt_resp,
+            &info.path,
+            info.frame_rate.as_f64(),
+            render_time,
+            frame_timing,
+            layer_breakdowns,
+            stage,
         );
         // Toggle Switches / Modes (AE's button under the switch columns; F4).
         let text = tr("Toggle Switches / Modes");

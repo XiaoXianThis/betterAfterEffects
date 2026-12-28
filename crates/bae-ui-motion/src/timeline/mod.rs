@@ -28,6 +28,7 @@ mod stroke_row;
 mod switches;
 #[cfg(test)]
 mod tests;
+mod timing_popover;
 mod waveform;
 mod wheel;
 mod work_area;
@@ -2254,16 +2255,26 @@ impl TimelinePanel {
             .into_iter()
             .find(|c| self.columns.visible(*c) && cols.on_screen(*c))
             .map(|c| full.left() + cols.x(c));
-        let render_time = session.lock().frame_render_time;
+        let (render_time, frame_timing, layer_breakdowns) = {
+            let s = session.lock();
+            (
+                s.frame_render_time,
+                s.frame_timing,
+                s.layer_timing_breakdowns.clone(),
+            )
+        };
         self.footer(
             ui,
             foot,
+            stage,
             &info,
             &axis,
             now,
             graph_left,
             switches_x,
             render_time,
+            frame_timing,
+            &layer_breakdowns,
         );
         self.columns.scrollbar(ui, foot, cols);
 

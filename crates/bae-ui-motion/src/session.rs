@@ -586,6 +586,8 @@ pub struct Session {
     /// Last UI frame in which a visible timeline requested per-layer CPU timings.
     pub(crate) timing_column_frame: Option<u64>,
     pub(crate) layer_times: HashMap<PrimPath, std::time::Duration>,
+    /// Per-layer stage breakdown (`eval`, `shutter_eval`, `prep`, `render_cpu`, `render_gpu`).
+    pub(crate) layer_timing_breakdowns: HashMap<PrimPath, crate::frame_cost::LayerTimingBreakdown>,
     /// Effect Controls shows this effect's input histogram (AE's Levels):
     /// the effect and the UI frame it was drawn in.
     pub(crate) histogram_wanted: Option<(PrimPath, u64)>,
@@ -596,6 +598,8 @@ pub struct Session {
     /// How long the viewer's last rendered frame took (AE's Frame Render
     /// Time under the Timeline).
     pub(crate) frame_render_time: Option<std::time::Duration>,
+    /// Detailed stage breakdown for [`Self::frame_render_time`].
+    pub(crate) frame_timing: Option<crate::frame_cost::FrameTimingBreakdown>,
     /// Comp shown in the viewer and timeline.
     pub active_comp: Option<PrimPath>,
     /// The comp active before it (AE's Switch Between Current and Last
@@ -919,10 +923,12 @@ impl Session {
             channel_frame: _,
             timing_column_frame: _,
             layer_times: _,
+            layer_timing_breakdowns: _,
             histogram_wanted: _,
             histogram: _,
             histogram_stamp: _,
             frame_render_time: _,
+            frame_timing: _,
             active_comp: _,
             last_comp: _,
             open_comps: _,

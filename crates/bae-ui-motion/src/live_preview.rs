@@ -90,7 +90,7 @@ pub(crate) struct LiveFrame {
     /// `None`: incomplete (something still warming up), the target is
     /// untouched.
     pub source: Option<bae_render::GpuImage>,
-    pub layer_times: Option<(PrimPath, Vec<(PrimPath, Duration)>)>,
+    pub layer_times: Option<(PrimPath, Vec<bae_render::LayerRenderTime>)>,
     /// How long it took to render, as the Timeline shows it.
     pub render_time: Option<Duration>,
     /// What it read from its footage's channels.
@@ -431,12 +431,33 @@ fn worker(gpu: Arc<GpuContext>, shared: Arc<Shared>) {
         }
         let render_took = started.elapsed();
         let layer_times = if job.measure {
-            engine
-                .renderer
-                .poll_layer_times()
-                .or_else(|| engine.layer_times.take())
+            engine.renderer.poll_layer_render_times().or_else(|| {
+                engine.layer_times.take().map(|(comp, cpu)| {
+                    (
+                        comp,
+                        cpu.into_iter()
+                            .map(|(layer, cpu)| bae_render::LayerRenderTime {
+                                layer,
+                                cpu,
+                                gpu: Duration::ZERO,
+                            })
+                            .collect(),
+                    )
+                })
+            })
         } else {
-            engine.layer_times.take()
+            engine.layer_times.take().map(|(comp, cpu)| {
+                (
+                    comp,
+                    cpu.into_iter()
+                        .map(|(layer, cpu)| bae_render::LayerRenderTime {
+                            layer,
+                            cpu,
+                            gpu: Duration::ZERO,
+                        })
+                        .collect(),
+                )
+            })
         };
         let render_time = engine
             .render_time

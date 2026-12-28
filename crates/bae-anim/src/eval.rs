@@ -2248,6 +2248,9 @@ impl CompiledComp {
         if js.is_some() && self.has_js_expressions {
             let mut props: Vec<(usize, &ExprProp)> = Vec::new();
             for (i, l) in self.layers.iter().enumerate() {
+                if kept[i].is_some() {
+                    continue;
+                }
                 l.for_each_expr(|e| {
                     if e.chains() {
                         props.push((i, e));
@@ -3307,12 +3310,41 @@ impl Evaluator {
         outer: &[OuterLayer],
         reads: Option<&mut crate::FrameReads>,
     ) -> Result<EvaluatedComp, EvalError> {
+        self.evaluate_shutter_selective(
+            stage,
+            comp,
+            (time, frame),
+            instance,
+            outer,
+            reads,
+            None,
+            None,
+        )
+    }
+
+    /// Evaluates one motion-blur shutter sample while reusing `reuse[i]` for
+    /// layers that do not need shutter re-evaluation (not blurred, not cameras
+    /// or lights, and not depended on by any blurred layer). Optionally records
+    /// per-layer evaluation times into `layer_times`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_shutter_selective(
+        &mut self,
+        stage: &Stage,
+        comp: &PrimPath,
+        (time, frame): (Time, Time),
+        instance: &[(&PrimPath, Time)],
+        outer: &[OuterLayer],
+        reads: Option<&mut crate::FrameReads>,
+        reuse: Option<Vec<Option<EvaluatedLayer>>>,
+        layer_times: Option<&mut Vec<Duration>>,
+    ) -> Result<EvaluatedComp, EvalError> {
         let instance = around(comp, instance, outer);
         let Some(reads) = reads else {
-            return self.evaluate_layers(stage, comp, (time, frame), &instance, None);
+            return self.evaluate_layers(stage, comp, (time, frame), &instance, reuse, layer_times);
         };
         self.frame_reads = Some(std::mem::take(reads));
-        let result = self.evaluate_layers(stage, comp, (time, frame), &instance, None);
+        let result =
+            self.evaluate_layers(stage, comp, (time, frame), &instance, reuse, layer_times);
         *reads = self.frame_reads.take().expect("trace installed");
         result
     }
@@ -3338,6 +3370,7 @@ impl Evaluator {
             (time, time),
             &around(comp, instance, &[]),
             None,
+            None,
         )
     }
 
@@ -3347,6 +3380,7 @@ impl Evaluator {
         comp: &PrimPath,
         (time, frame): (Time, Time),
         instance: &[Around<'_>],
+        reuse: Option<Reuse>,
         layer_times: Option<&mut Vec<Duration>>,
     ) -> Result<EvaluatedComp, EvalError> {
         let compiled = if instance.is_empty() {
@@ -3360,7 +3394,7 @@ impl Evaluator {
             t.resize(compiled.layers.len(), Duration::ZERO);
             t.as_mut_slice()
         });
-        let out = self.evaluate_compiled(stage, &compiled, (time, frame), None, layer_times);
+        let out = self.evaluate_compiled(stage, &compiled, (time, frame), reuse, layer_times);
         let traced = self.frame_reads.is_some() && !instance.is_empty();
         let given = if traced {
             self.given(stage, comp, instance)
@@ -3425,6 +3459,7 @@ impl Evaluator {
             comp,
             (time, time),
             &instance,
+            None,
             layer_times.as_deref_mut(),
         )?;
         // (AE lets a comp publish a property of a comp further in.)

@@ -6,6 +6,7 @@
 //! the render thread encodes N. The UI presents completed frames.
 
 use crate::disk_frames::DiskFrames;
+use crate::frame_cost::{EvalBreakdown, FrameTimingBreakdown, LayerEvalTiming};
 use crate::gpu_preview::{PreviewEffects, PreviewImage, PreviewSources, RenderEngine};
 use crate::preview_snapshot::PreviewSnapshot;
 use bae_anim::{AttrError, Evaluator, FrameReads};
@@ -17,26 +18,26 @@ use bae_gpu::{
 };
 use bae_model::{FrameRate, PrimPath, Stage, Time, TimeRange};
 use bae_render::cache::{FrameCache, FrameKey};
-use bae_render::{AnimEvaluator, IRect, OutputTarget, RenderPurpose};
+use bae_render::{AnimEvaluator, IRect, LayerRenderTime, OutputTarget, RenderPurpose};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-type LayerTimesList = Vec<(PrimPath, Duration)>;
+type LayerRenderList = Vec<LayerRenderTime>;
 /// Newest per-layer timing reported by the playback worker:
 /// `(comp, eval_layer_times, render_layer_times)` where `render_layer_times`
-/// holds pure render (CPU + GPU) times without expression eval.
-pub(super) type PlaybackLayerTimes = (PrimPath, LayerTimesList, LayerTimesList);
+/// holds per-layer CPU and GPU render times separately.
+pub(super) type PlaybackLayerTimes = (PrimPath, Vec<LayerEvalTiming>, LayerRenderList);
 
 /// Render-side timing captured for a [`Picture`] and carried across GPU/RAM
 /// caches so cached (green) frames still report their real render cost.
 #[derive(Default)]
 pub(super) struct RenderTiming {
-    /// Plan + pure CPU encode + GPU time (excludes expression evaluation).
-    pub(super) render_time: std::sync::OnceLock<Duration>,
+    /// `(plan, pure_cpu_encode, gpu_time)` excluding expression evaluation.
+    pub(super) render_parts: std::sync::OnceLock<(Duration, Duration, Duration)>,
     /// Per-layer render (CPU + GPU) times recorded when the Render Time column
     /// was enabled; `None` if rendered while layer timing was off.
-    pub(super) layer_times: Mutex<Option<(PrimPath, LayerTimesList)>>,
+    pub(super) layer_times: Mutex<Option<(PrimPath, LayerRenderList)>>,
 }
 
 impl RenderTiming {
@@ -48,12 +49,51 @@ impl RenderTiming {
 /// Timing metadata for the frame currently displayed by [`PlaybackPreview`].
 pub(super) struct ShownTiming {
     pub(super) comp: PrimPath,
-    /// Total frame render time (`eval + plan + pure CPU + GPU`), once known.
-    pub(super) frame_time: Option<Duration>,
-    /// Per-layer expression evaluation times recorded when this frame evaluated.
-    pub(super) eval_layer_times: Arc<[(PrimPath, Duration)]>,
+    /// Full stage breakdown (`eval + shutter + prep + plan + cpu + gpu`), once known.
+    pub(super) frame_breakdown: Option<FrameTimingBreakdown>,
+    /// Per-layer expression/shutter/prep times recorded when this frame evaluated.
+    pub(super) eval_layer_times: Arc<[LayerEvalTiming]>,
     /// Per-layer render (CPU + GPU) times recorded when this frame rendered.
-    pub(super) render_layer_times: Option<LayerTimesList>,
+    pub(super) render_layer_times: Option<LayerRenderList>,
+}
+
+pub(super) fn combine_eval_layer_timings(
+    eval: &[(PrimPath, Duration)],
+    shutter: &[(PrimPath, Duration)],
+    prep: &[(PrimPath, Duration)],
+) -> Vec<LayerEvalTiming> {
+    let mut out: Vec<LayerEvalTiming> = eval
+        .iter()
+        .map(|(layer, d)| LayerEvalTiming {
+            layer: layer.clone(),
+            eval: *d,
+            shutter_eval: Duration::ZERO,
+            prep: Duration::ZERO,
+        })
+        .collect();
+    for (layer, d) in shutter {
+        match out.iter_mut().find(|e| &e.layer == layer) {
+            Some(entry) => entry.shutter_eval += *d,
+            None => out.push(LayerEvalTiming {
+                layer: layer.clone(),
+                eval: Duration::ZERO,
+                shutter_eval: *d,
+                prep: Duration::ZERO,
+            }),
+        }
+    }
+    for (layer, d) in prep {
+        match out.iter_mut().find(|e| &e.layer == layer) {
+            Some(entry) => entry.prep += *d,
+            None => out.push(LayerEvalTiming {
+                layer: layer.clone(),
+                eval: Duration::ZERO,
+                shutter_eval: Duration::ZERO,
+                prep: *d,
+            }),
+        }
+    }
+    out
 }
 
 pub(crate) mod idle;
@@ -183,10 +223,10 @@ struct Slot {
     /// of 24 frames a second in a comp of 60 is a new picture for two frames
     /// in five.
     same_as: Option<Time>,
-    /// Wall-clock expression evaluation time for this frame.
-    eval_time: Duration,
-    /// Per-layer expression evaluation times for this frame.
-    eval_layer_times: Arc<[(PrimPath, Duration)]>,
+    /// Wall-clock expression evaluation breakdown for this frame.
+    eval_breakdown: EvalBreakdown,
+    /// Per-layer evaluation (expression + shutter + prep) times for this frame.
+    eval_layer_times: Arc<[LayerEvalTiming]>,
     picture: Arc<Picture>,
 }
 
@@ -210,15 +250,15 @@ impl Slot {
     fn again(
         &self,
         time: Time,
-        eval_time: Duration,
-        eval_layer_times: Arc<[(PrimPath, Duration)]>,
+        eval_breakdown: EvalBreakdown,
+        eval_layer_times: Arc<[LayerEvalTiming]>,
     ) -> Arc<Slot> {
         Arc::new(Slot {
             comp: self.comp.clone(),
             time,
             errors: self.errors.clone(),
             same_as: Some(self.same_as.unwrap_or(self.time)),
-            eval_time,
+            eval_breakdown,
             eval_layer_times,
             picture: self.picture.clone(),
         })
@@ -393,6 +433,8 @@ struct Demand {
     looping: bool,
     reverse: bool,
     skip: u32,
+    /// Display presentation step in comp frames (`(skip + 1) * per_refresh`).
+    shown_every: i64,
     rate: FrameRate,
     repaint: egui::Context,
 }
@@ -747,6 +789,45 @@ impl std::ops::Deref for Ready {
     }
 }
 
+/// Rolling 3-sample median of frame stage duration for a single comp.
+/// Immune to one-frame cold shader compile or OS scheduler spikes while
+/// adapting both up (heavy section) and down (light section) in 2 frames.
+#[derive(Clone, Debug)]
+struct TimingWindow {
+    comp: u64,
+    samples: [Duration; 3],
+    len: usize,
+    next: usize,
+}
+
+impl TimingWindow {
+    fn record(&mut self, comp: u64, took: Duration) {
+        if self.comp != comp {
+            self.comp = comp;
+            self.len = 0;
+            self.next = 0;
+        }
+        self.samples[self.next] = took;
+        self.next = (self.next + 1) % 3;
+        self.len = (self.len + 1).min(3);
+    }
+
+    fn median(&self, comp: u64) -> Option<Duration> {
+        if self.comp != comp || self.len == 0 {
+            return None;
+        }
+        match self.len {
+            1 => Some(self.samples[0]),
+            2 => Some(self.samples[0].min(self.samples[1])),
+            _ => {
+                let mut s = self.samples;
+                s.sort_unstable();
+                Some(s[1])
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     cache: DisplayCache,
@@ -780,6 +861,10 @@ struct Mailbox {
     /// How long a lane that knew the comp took for its last frame: evaluated
     /// and planned.
     work: Option<(u64, Duration)>,
+    /// Rolling 3-sample median of single-lane eval+plan time for the active comp.
+    eval_timing: Option<TimingWindow>,
+    /// Rolling 3-sample median of warm GPU render time for the active comp.
+    render_timing: Option<TimingWindow>,
     /// Frames going from RAM to the GPU ([`upload_worker`]).
     uploading: Vec<Time>,
     failed: Vec<Time>,
@@ -795,7 +880,10 @@ struct Mailbox {
 }
 
 enum Work {
-    Render(Arc<Scene>, Time, i64),
+    /// Render this frame for display (the final `bool` is true when scheduled
+    /// ahead by predictive lead, so lanes fan out immediately instead of piling
+    /// onto one warm lane).
+    Render(Arc<Scene>, Time, i64, bool),
     /// Evaluate it and build its graph; it is drawn when its turn comes.
     Prepare(Arc<Scene>, Time, i64),
     CheckMore,
@@ -876,6 +964,40 @@ impl Mailbox {
         live_epoch.store(self.epoch, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many comp frames `time` lies behind the live playhead `d.at`
+    /// (`0` when at or ahead of the playhead).
+    fn behind_playhead(d: &Demand, time: Time) -> i64 {
+        let frames = d.rate.time_to_frame(d.range.duration()).max(1);
+        let until = d.until(time);
+        if d.looping {
+            if until > frames / 2 {
+                frames - until
+            } else {
+                0
+            }
+        } else {
+            (-until).max(0)
+        }
+    }
+
+    fn record_timing(slot: &mut Option<TimingWindow>, comp: u64, took: Duration) {
+        let window = slot.get_or_insert_with(|| TimingWindow {
+            comp,
+            samples: [Duration::ZERO; 3],
+            len: 0,
+            next: 0,
+        });
+        window.record(comp, took);
+    }
+
+    pub(super) fn record_eval(&mut self, comp: u64, took: Duration) {
+        Self::record_timing(&mut self.eval_timing, comp, took);
+    }
+
+    pub(super) fn record_render(&mut self, comp: u64, took: Duration) {
+        Self::record_timing(&mut self.render_timing, comp, took);
+    }
+
     /// Under Auto Drop Frames, whether `time` has fallen behind the live
     /// playhead `d.at` by at least two playback steps (leaving one step of
     /// vsync slack so full-FPS pipelined playback never drops healthy frames).
@@ -886,19 +1008,114 @@ impl Mailbox {
         if d.stands_still() {
             return false;
         }
-        let frames = d.rate.time_to_frame(d.range.duration()).max(1);
-        let until = d.until(time);
-        let behind = if d.looping {
-            if until > frames / 2 {
-                frames - until
-            } else {
-                0
-            }
-        } else {
-            (-until).max(0)
-        };
+        let behind = Self::behind_playhead(d, time);
         let stride = i64::from(d.skip) + 1;
         behind >= 2 * stride
+    }
+
+    /// When playing forward with Auto Drop Frames and single-frame compute
+    /// exceeds one frame interval, compute `(lead_frames, eff_stride)` so the
+    /// parallel lanes target future frames that will land right on time instead
+    /// of chasing frames that expire before they finish.
+    fn predictive_schedule(&self, d: &Demand) -> Option<(i64, i64)> {
+        if !self.followed || d.stands_still() || d.reverse || d.idle.is_some() {
+            return None;
+        }
+        let comp = lanes::comp_id(&d.scene.key.path);
+        let eval = self.eval_timing.as_ref().and_then(|w| w.median(comp));
+        let render = self.render_timing.as_ref().and_then(|w| w.median(comp));
+        if eval.is_none() && render.is_none() {
+            return None;
+        }
+        let eval = eval.unwrap_or_default();
+        let render = render.unwrap_or_default();
+        let single = eval + render;
+        let dt = 1.0 / d.preview_fps.max(1.0);
+        // Fast comps that finish within ~1 frame interval keep zero-lead
+        // sequential scheduling and full RAM preview caching.
+        if single.as_secs_f64() <= dt * 1.1 {
+            return None;
+        }
+        let lanes = self.lanes.max(1) as f64;
+        let throughput_period = (eval.as_secs_f64() / lanes).max(render.as_secs_f64());
+        let base_stride = d.shown_every.max(i64::from(d.skip) + 1);
+        let eff_stride = ((throughput_period / dt).ceil() as i64).max(base_stride);
+        let span = (d.rate.time_to_frame(d.range.end) - d.rate.time_to_frame(d.range.start)).max(1);
+        let max_lead = (span / 2).clamp(1, 30);
+        // Add half a frame of jitter cushion above `single / dt` so frames
+        // finish just before their playhead tick without excessive lead.
+        let lead = ((single.as_secs_f64() / dt) + 0.5).ceil() as i64;
+        let lead = lead.clamp(1, max_lead);
+        Some((lead, eff_stride))
+    }
+
+    /// Pick the next future frame to render/prepare along the quantized
+    /// `eff_stride` grid starting `lead` frames ahead of `d.at`. Once the
+    /// aligned grid ahead is already cached in RAM (Pass 2+), fill in-between
+    /// missing frames so subsequent loops converge to full-FPS RAM playback.
+    fn next_predictive(&self, d: &Demand, lead: i64, eff_stride: i64, beyond: bool) -> Work {
+        let first = d.rate.time_to_frame(d.range.start);
+        let end = d.rate.time_to_frame(d.range.end);
+        let span = (end - first).max(1);
+        let at_f = d.rate.time_to_frame(d.at);
+        let raw = (at_f - first).max(0) + lead;
+        // Snap up onto a fixed grid anchored at `first` so consecutive ticks
+        // agree on the exact same future frames instead of thrashing odd/even.
+        let aligned = ((raw + eff_stride - 1) / eff_stride) * eff_stride;
+        let resolve = |offset: i64| -> Option<Time> {
+            if offset < span {
+                Some(d.rate.frame_to_time(first + offset))
+            } else if d.looping {
+                Some(d.rate.frame_to_time(first + offset.rem_euclid(span)))
+            } else {
+                None
+            }
+        };
+        let needs_render = |t: Time| -> bool {
+            !self.cache.ram.contains(&d.scene.key.frame(t))
+                && !self.shows_or_uploads(d, t)
+                && !self.queued.contains(&t)
+                && !self.failed.contains(&t)
+                && !(beyond && self.ahead.contains(&t))
+        };
+        let horizon = if beyond {
+            DEPTH + self.lanes.max(1)
+        } else {
+            DEPTH
+        };
+        // Pass 1: prioritize the throughput-matched grid so every lane output
+        // lands on time at steady FPS with near-zero A/V latency.
+        for k in 0..horizon {
+            let Some(t) = resolve(aligned + (k as i64) * eff_stride) else {
+                break;
+            };
+            if needs_render(t) {
+                return Work::Render(d.scene.clone(), t, eff_stride, true);
+            }
+        }
+        // Pass 2: if the immediate aligned grid is already in RAM (e.g. Pass 2
+        // of a loop), opportunistically fill the skipped in-between frames so
+        // the next pass reaches full FPS from RAM cache.
+        let base_stride = d.shown_every.max(i64::from(d.skip) + 1);
+        if eff_stride > base_stride {
+            let grid_cached = (0..DEPTH).all(|k| {
+                resolve(aligned + (k as i64) * eff_stride).is_none_or(|t| {
+                    self.cache.ram.contains(&d.scene.key.frame(t)) || self.shows_or_uploads(d, t)
+                })
+            });
+            if grid_cached {
+                let gap_horizon = horizon * (eff_stride as usize).min(4);
+                for k in 0..gap_horizon {
+                    let Some(t) = resolve(raw + (k as i64) * base_stride) else {
+                        break;
+                    };
+                    if needs_render(t) {
+                        return Work::Render(d.scene.clone(), t, base_stride, true);
+                    }
+                }
+            }
+        }
+        Work::Wait
     }
 
     /// The playhead was dragged on while a frame of `epoch` was drawn. It
@@ -954,34 +1171,39 @@ impl Mailbox {
     /// playhead scrubbing, cap in-flight work to 1 frame for minimum latency;
     /// during playback keep full [`DEPTH`] pipelining so full-FPS comps stay
     /// smooth and fill the RAM preview cache.
-    fn next_frame(&mut self, scrubbing: bool) -> Work {
+    fn next_frame(&mut self, scrubbing: bool, auto_drop: bool) -> Work {
         if scrubbing {
             return if self.queued.is_empty() {
-                self.next_wanted(false, true)
+                self.next_wanted(false, true, false)
             } else {
                 Work::Wait
             };
         }
         if self.queued.len() < DEPTH {
-            return self.next_wanted(false, false);
+            return self.next_wanted(false, false, auto_drop);
         }
         if self.lanes < 2 || self.ahead.len() >= self.lanes {
             return Work::Wait;
         }
-        match self.next_wanted(true, false) {
-            Work::Render(scene, time, stride) => Work::Prepare(scene, time, stride),
+        match self.next_wanted(true, false, auto_drop) {
+            Work::Render(scene, time, stride, _) => Work::Prepare(scene, time, stride),
             work => work,
         }
     }
 
     /// The next frame that is not at hand nor drawn; `beyond` those being
-    /// prepared. When `display_only` is true (scrubbing or falling behind under
-    /// Auto Drop Frames), skip background RAM/idle pre-caching so every cycle
-    /// serves the live playhead frame.
-    fn next_wanted(&mut self, beyond: bool, display_only: bool) -> Work {
+    /// prepared. When `display_only` is true (scrubbing), skip background
+    /// RAM/idle pre-caching so every cycle serves the live playhead frame.
+    fn next_wanted(&mut self, beyond: bool, display_only: bool, auto_drop: bool) -> Work {
         let Some(d) = self.demand.as_ref() else {
             return Work::Wait;
         };
+        if auto_drop
+            && !display_only
+            && let Some((lead, eff_stride)) = self.predictive_schedule(d)
+        {
+            return self.next_predictive(d, lead, eff_stride, beyond);
+        }
         let needed = |t: Time, display: bool| {
             let available = self.cache.ram.contains(&d.scene.key.frame(t))
                 || if display {
@@ -1005,6 +1227,7 @@ impl Mailbox {
                 d.scene.clone(),
                 time,
                 (i64::from(d.skip) + 1) * if d.reverse { -1 } else { 1 },
+                false,
             );
         }
         if beyond {
@@ -1017,7 +1240,7 @@ impl Mailbox {
             && !self.queued.contains(&time)
             && !self.failed.contains(&time)
         {
-            return Work::Render(d.scene.clone(), time, 1);
+            return Work::Render(d.scene.clone(), time, 1, false);
         }
         if display_only {
             return Work::Wait;
@@ -1050,7 +1273,7 @@ impl Mailbox {
             let time = d.rate.frame_to_time(frame);
             if needed(time, false) {
                 allowance -= 1;
-                work = Work::Render(d.scene.clone(), time, 1);
+                work = Work::Render(d.scene.clone(), time, 1, false);
                 break;
             }
         }
@@ -1190,7 +1413,7 @@ impl Mailbox {
                 passed.get_or_insert(index);
             } else if missing {
                 let stride = if d.reverse { -stride } else { stride };
-                work = Work::Render(d.scene.clone(), time, stride);
+                work = Work::Render(d.scene.clone(), time, stride, false);
                 if !beyond {
                     self.for_ram.push(time);
                 }
@@ -1322,11 +1545,20 @@ impl PlaybackPreview {
     /// frames served from GPU or RAM caches).
     pub(super) fn shown_timing(&self) -> Option<ShownTiming> {
         let shown = self.shown.as_ref()?;
-        let frame_time = shown
-            .render_timing
-            .render_time
-            .get()
-            .map(|render| shown.eval_time + *render);
+        let frame_breakdown =
+            shown
+                .render_timing
+                .render_parts
+                .get()
+                .map(|&(plan, render_cpu, render_gpu)| FrameTimingBreakdown {
+                    eval: shown.eval_breakdown.eval,
+                    shutter_eval: shown.eval_breakdown.shutter_eval,
+                    shutter_samples: shown.eval_breakdown.shutter_samples,
+                    prep: shown.eval_breakdown.prep,
+                    plan,
+                    render_cpu,
+                    render_gpu,
+                });
         let render_layer_times = shown
             .render_timing
             .layer_times
@@ -1336,7 +1568,7 @@ impl PlaybackPreview {
             .map(|(_, times)| times.clone());
         Some(ShownTiming {
             comp: shown.comp.clone(),
-            frame_time,
+            frame_breakdown,
             eval_layer_times: shown.eval_layer_times.clone(),
             render_layer_times,
         })
@@ -1935,6 +2167,8 @@ impl PlaybackPreview {
                     .map_or_else(|| "started".to_owned(), |d| key.changes_from(&d.scene.key))
             );
             state.start_over(&self.shared.live_epoch);
+            state.eval_timing = None;
+            state.render_timing = None;
             state.queued.clear();
             state.ready.clear();
             state.failed.clear();
@@ -1963,6 +2197,7 @@ impl PlaybackPreview {
                 looping,
                 reverse: false,
                 skip,
+                shown_every: 1,
                 rate,
                 repaint: repaint.clone(),
             });
@@ -2008,6 +2243,7 @@ impl PlaybackPreview {
             d.range = range;
             d.looping = looping;
             d.skip = skip;
+            d.shown_every = shown_every.max(1);
             d.rate = rate;
             d.preview_fps = preview_fps;
             d.times.clear();
@@ -2199,10 +2435,14 @@ impl PlaybackPreview {
     /// Tests: nothing is on its way, nor drawn before the playhead goes on.
     #[cfg(test)]
     pub(crate) fn rests(&self) -> bool {
+        let auto_drop = self
+            .shared
+            .auto_drop_frames
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut state = self.shared.state.lock().unwrap();
         state.queued.is_empty()
             && state.uploading.is_empty()
-            && matches!(state.next_wanted(false, false), Work::Wait)
+            && matches!(state.next_wanted(false, false, auto_drop), Work::Wait)
     }
 
     /// The frames asked for now.
@@ -2267,9 +2507,9 @@ struct Job {
     stride: i64,
     errors: Vec<AttrError>,
     reads: FrameReads,
-    eval_time: Duration,
+    eval_breakdown: EvalBreakdown,
     plan_time: Duration,
-    eval_layer_times: Vec<(PrimPath, Duration)>,
+    eval_layer_times: Vec<LayerEvalTiming>,
 }
 
 /// Shows the frames that are in RAM: on a thread of its own, or they wait
@@ -2432,6 +2672,9 @@ fn render_worker(
     let mut synced = None;
     // The project version the engine's evaluator caches hold.
     let mut evaluated: Option<u64> = None;
+    // Comp whose shaders are already warm on this renderer (skip the cold first
+    // frame so one-time pipeline compilation never inflates `render_timing`).
+    let mut warm_comp: Option<u64> = None;
     // Packing one mapped 4K picture can take more than a refresh. Pack two
     // different frames concurrently. A rendezvous plus the producer bounds
     // outstanding transfers at three, including across a scrub or stop.
@@ -2638,8 +2881,8 @@ fn render_worker(
             };
             let (shared, registry, spares) = (shared.clone(), registry.clone(), spares.clone());
             let comp = job.scene.key.path.clone();
-            let eval_time = job.eval_time;
-            let eval_layer_times: Arc<[(PrimPath, Duration)]> = job.eval_layer_times.into();
+            let eval_breakdown = job.eval_breakdown;
+            let eval_layer_times: Arc<[LayerEvalTiming]> = job.eval_layer_times.into();
             let errors = job.errors;
             d.read_async(
                 key,
@@ -2671,7 +2914,7 @@ fn render_worker(
                         time,
                         errors,
                         same_as: None,
-                        eval_time,
+                        eval_breakdown,
                         eval_layer_times,
                         picture: Arc::new(picture),
                     });
@@ -2698,11 +2941,11 @@ fn render_worker(
                 && last.slot.errors.is_empty()
                 && job.errors.is_empty()
         });
-        let eval_layer_times_arc: Arc<[(PrimPath, Duration)]> = job.eval_layer_times.clone().into();
+        let eval_layer_times_arc: Arc<[LayerEvalTiming]> = job.eval_layer_times.clone().into();
         let same = same.map(|last| {
             (
                 last.slot
-                    .again(job.time, job.eval_time, eval_layer_times_arc.clone()),
+                    .again(job.time, job.eval_breakdown, eval_layer_times_arc.clone()),
                 last.ram.clone(),
             )
         });
@@ -2832,7 +3075,7 @@ fn render_worker(
                     time: job.time,
                     errors: job.errors,
                     same_as: None,
-                    eval_time: job.eval_time,
+                    eval_breakdown: job.eval_breakdown,
                     eval_layer_times: eval_layer_times_arc.clone(),
                     picture: Arc::new(picture),
                 });
@@ -2863,15 +3106,37 @@ fn render_worker(
                     && measure
                     && let Some((comp, cpu_times)) = engine.layer_times.take()
                 {
+                    let cpu_render: Vec<LayerRenderTime> = cpu_times
+                        .into_iter()
+                        .map(|(layer, cpu)| LayerRenderTime {
+                            layer,
+                            cpu,
+                            gpu: Duration::ZERO,
+                        })
+                        .collect();
                     {
                         let mut slot_times = slot.render_timing.layer_times.lock().unwrap();
                         if slot_times.is_none() {
-                            *slot_times = Some((comp.clone(), cpu_times.clone()));
+                            *slot_times = Some((comp.clone(), cpu_render.clone()));
                         }
                     }
                     let mut guard = shared.layer_times.lock().unwrap();
                     if guard.as_ref().is_none_or(|(seq, _)| frame_seq > *seq) {
-                        *guard = Some((frame_seq, (comp, job.eval_layer_times.clone(), cpu_times)));
+                        *guard =
+                            Some((frame_seq, (comp, job.eval_layer_times.clone(), cpu_render)));
+                    }
+                }
+                if same.is_none() {
+                    let comp = lanes::comp_id(&scene.key.path);
+                    let render_took = started.elapsed();
+                    if warm_comp == Some(comp) {
+                        shared
+                            .state
+                            .lock()
+                            .unwrap()
+                            .record_render(comp, render_took);
+                    } else {
+                        warm_comp = Some(comp);
                     }
                 }
                 tracing::debug!(
@@ -2898,7 +3163,7 @@ fn render_worker(
                     .filter(|_| !temporal && same.is_none() && slot.channels.is_none());
                 let cost = Arc::new(std::sync::OnceLock::new());
                 let (report, resolution) = (shared.cost.clone(), scene.key.resolution);
-                let eval_time = job.eval_time;
+                let eval_breakdown = job.eval_breakdown;
                 let plan_time = job.plan_time;
                 let clock = if same.is_none() {
                     engine.renderer.take_frame_clock()
@@ -2911,12 +3176,23 @@ fn render_worker(
                     let render_timing = slot.render_timing.clone();
                     // Exclude paced `submitter.wait()` stalls from CPU time so
                     // `cpu + gpu_time` never double-counts GPU wait time.
-                    let cpu = plan_time + started.elapsed().saturating_sub(engine.render_wait);
+                    let render_cpu = started.elapsed().saturating_sub(engine.render_wait);
                     clock.stop_after(&gpu, Some(&slot.texture), move |gpu_time| {
-                        let took = cpu + gpu_time;
+                        let breakdown = FrameTimingBreakdown {
+                            eval: eval_breakdown.eval,
+                            shutter_eval: eval_breakdown.shutter_eval,
+                            shutter_samples: eval_breakdown.shutter_samples,
+                            prep: eval_breakdown.prep,
+                            plan: plan_time,
+                            render_cpu,
+                            render_gpu: gpu_time,
+                        };
+                        let took = breakdown.render_total();
                         let _ = cost.set(took);
-                        let _ = render_timing.render_time.set(took);
-                        report.record_with_eval(resolution, took, eval_time);
+                        let _ = render_timing
+                            .render_parts
+                            .set((plan_time, render_cpu, gpu_time));
+                        report.record_breakdown(resolution, breakdown);
                         bae_gpu::warm_up::request_redraw();
                     });
                 }
@@ -2996,13 +3272,27 @@ fn render_worker(
                         // render's start and the previous completion.
                         let now = Instant::now();
                         let mut last = last_done.lock().unwrap();
-                        let took = plan_time + (now - started.max(*last));
+                        let render_gpu = now - started.max(*last);
+                        let took = plan_time + render_gpu;
                         *last = now;
                         drop(last);
                         if !timed {
+                            let breakdown = FrameTimingBreakdown {
+                                eval: eval_breakdown.eval,
+                                shutter_eval: eval_breakdown.shutter_eval,
+                                shutter_samples: eval_breakdown.shutter_samples,
+                                prep: eval_breakdown.prep,
+                                plan: plan_time,
+                                render_cpu: Duration::ZERO,
+                                render_gpu,
+                            };
                             let _ = cost.set(took);
-                            let _ = fallback_timing.render_time.set(took);
-                            report.record_with_eval(resolution, took, eval_time);
+                            let _ = fallback_timing.render_parts.set((
+                                plan_time,
+                                Duration::ZERO,
+                                render_gpu,
+                            ));
+                            report.record_breakdown(resolution, breakdown);
                             bae_gpu::warm_up::request_redraw();
                         }
                         if let Some(publish_frame) = on_complete {
@@ -3287,8 +3577,32 @@ fn publish(
     }
     state.ready.retain(|s| s.time != slot.time);
     state.ready.push_back(slot);
-    while state.ready.len() > DEPTH {
-        state.ready.pop_front();
+    // Keep enough ready slots for pipelined / predictive-lead frames so early
+    // completions ahead of `d.at` are not evicted before the playhead arrives.
+    let keep = DEPTH.max(state.lanes + 2);
+    while state.ready.len() > keep {
+        let evict_idx = state.demand.as_ref().and_then(|d| {
+            // Prefer evicting frames already behind the playhead first.
+            state
+                .ready
+                .iter()
+                .position(|s| Mailbox::behind_playhead(d, s.time) > 0)
+                // If all slots are still upcoming, evict the furthest future
+                // frame (it stays in RAM cache) so imminent frames stay hot.
+                .or_else(|| {
+                    state
+                        .ready
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, s)| d.until(s.time))
+                        .map(|(i, _)| i)
+                })
+        });
+        if let Some(idx) = evict_idx {
+            state.ready.remove(idx);
+        } else {
+            state.ready.pop_front();
+        }
     }
     let repaint = state.demand.as_ref().map(|d| d.repaint.clone());
     drop(state);
@@ -4374,6 +4688,7 @@ mod tests {
             looping: true,
             reverse: false,
             skip: 0,
+            shown_every: 1,
             rate,
             repaint: egui::Context::default(),
         };
@@ -4391,10 +4706,163 @@ mod tests {
         // Playback always keeps DEPTH pipelining so full-FPS comps fill RAM cache.
         mailbox.queued.push(f(10));
         assert!(matches!(
-            mailbox.next_frame(false),
-            Work::Render(_, t, _) if t == f(11)
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, _, false) if t == f(11)
         ));
         // Interactive scrubbing caps in-flight work to 1 frame for low latency.
-        assert!(matches!(mailbox.next_frame(true), Work::Wait));
+        assert!(matches!(mailbox.next_frame(true, true), Work::Wait));
+    }
+
+    #[test]
+    fn predictive_lead_and_adaptive_stride_schedule_future_grid() {
+        let rate = FrameRate::FPS_60;
+        let path = PrimPath::new("/comps/heavy").unwrap();
+        let comp = lanes::comp_id(&path);
+        let stage = Stage::new();
+        let key = SceneKey {
+            revision: 1,
+            files: 0,
+            path: path.clone(),
+            resolution: [1, 1],
+            display: 0,
+            scope_source: false,
+            sources: None,
+            effects: None,
+            float: false,
+        };
+        let scene = Arc::new(Scene {
+            reads: Default::default(),
+            key: key.clone(),
+            files: Arc::default(),
+            snapshot: PreviewSnapshot::take(&stage),
+            sources: None,
+            effects: None,
+        });
+        let f = |n: i64| rate.frame_to_time(n);
+        let make_demand = |at: i64, looping: bool| Demand {
+            preview_fps: 60.0,
+            scene: scene.clone(),
+            at: f(at),
+            times: vec![f(at), f(at + 1), f(at + 2)],
+            display_times: 3,
+            present_on_submit: false,
+            fill_index: 0,
+            passed: None,
+            settled: false,
+            idle: None,
+            idle_index: 0,
+            idle_allowance: 0,
+            range: TimeRange::new(f(0), f(120)),
+            looping,
+            reverse: false,
+            skip: 0,
+            shown_every: 1,
+            rate,
+            repaint: egui::Context::default(),
+        };
+        let mut mailbox = Mailbox {
+            demand: Some(make_demand(10, true)),
+            lanes: 3,
+            followed: true,
+            ..Mailbox::default()
+        };
+
+        // 1. Fast comp (5 ms eval + 3 ms render <= 16.7 ms): no lead, normal order.
+        mailbox.record_eval(comp, Duration::from_millis(5));
+        mailbox.record_render(comp, Duration::from_millis(3));
+        assert_eq!(
+            mailbox.predictive_schedule(mailbox.demand.as_ref().unwrap()),
+            None
+        );
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 1, false) if t == f(10)
+        ));
+
+        // 1b. Rolling 3-sample median ignores a single-frame 500 ms spike.
+        mailbox.record_render(comp, Duration::from_millis(3));
+        mailbox.record_render(comp, Duration::from_millis(500));
+        assert_eq!(
+            mailbox.predictive_schedule(mailbox.demand.as_ref().unwrap()),
+            None
+        );
+
+        // 2. Medium-heavy comp (30 ms eval + 5 ms render, 3 lanes):
+        //    throughput = 30/3 = 10 ms/frame < 16.7 ms -> full 60 fps (stride 1)
+        //    with lead = ceil(35 / 16.67 + 0.5) = 3 frames ahead.
+        mailbox.eval_timing = None;
+        mailbox.render_timing = None;
+        mailbox.record_eval(comp, Duration::from_millis(30));
+        mailbox.record_render(comp, Duration::from_millis(5));
+        assert_eq!(
+            mailbox.predictive_schedule(mailbox.demand.as_ref().unwrap()),
+            Some((3, 1))
+        );
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 1, true) if t == f(13)
+        ));
+        // When auto_drop is OFF, AE mode keeps strict sequential order from d.at.
+        assert!(matches!(
+            mailbox.next_frame(false, false),
+            Work::Render(_, t, 1, false) if t == f(10)
+        ));
+
+        // 3. Extreme stress comp (95 ms eval + 5 ms render, 3 lanes):
+        //    throughput = 95/3 = 31.7 ms/frame -> stride 2 (30 fps),
+        //    lead = ceil(100 / 16.67 + 0.5) = 7 frames ahead.
+        mailbox.eval_timing = None;
+        mailbox.render_timing = None;
+        mailbox.record_eval(comp, Duration::from_millis(95));
+        mailbox.record_render(comp, Duration::from_millis(5));
+        assert_eq!(
+            mailbox.predictive_schedule(mailbox.demand.as_ref().unwrap()),
+            Some((7, 2))
+        );
+        // At f(10): raw = 17 -> quantized up to even grid = f(18), f(20), f(22).
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 2, true) if t == f(18)
+        ));
+        mailbox.queued.push(f(18));
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 2, true) if t == f(20)
+        ));
+        mailbox.queued.push(f(20));
+        // Next playhead tick f(11): raw = 18 -> quantized grid STILL starts at
+        // f(18), f(20), f(22) — zero odd/even thrashing!
+        mailbox.demand = Some(make_demand(11, true));
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 2, true) if t == f(22)
+        ));
+        mailbox.queued.push(f(22));
+        // With DEPTH queued, `next_frame` prepares ahead along the same grid.
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Prepare(_, t, 2) if t == f(24)
+        ));
+
+        // 4. Loop wrap across range end (120 frames): at f(116), raw = 123 ->
+        //    aligned = 124 -> wraps cleanly to f(4).
+        mailbox.queued.clear();
+        mailbox.demand = Some(make_demand(116, true));
+        assert!(matches!(
+            mailbox.next_frame(false, true),
+            Work::Render(_, t, 2, true) if t == f(4)
+        ));
+        // Non-looping past range end waits cleanly instead of overshooting.
+        mailbox.demand = Some(make_demand(116, false));
+        assert!(matches!(mailbox.next_frame(false, true), Work::Wait));
+
+        // 5. Recovery to light section: 2 fast samples immediately restore normal
+        //    zero-lead full-FPS scheduling.
+        mailbox.record_eval(comp, Duration::from_millis(4));
+        mailbox.record_eval(comp, Duration::from_millis(4));
+        assert_eq!(
+            mailbox.predictive_schedule(mailbox.demand.as_ref().unwrap()),
+            None
+        );
     }
 }

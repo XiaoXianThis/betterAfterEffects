@@ -435,8 +435,8 @@ pub struct Renderer {
     layer_times_cb: Option<crate::gpu_timer::LayerTimesCallback>,
     /// The newest per-layer GPU times read back.
     gpu_times: Vec<(PrimPath, Duration)>,
-    /// Newest unread `(comp, cpu + gpu)` per-layer times from [`Self::gpu_timer`].
-    pending_layer_times: Option<(PrimPath, Vec<(PrimPath, Duration)>)>,
+    /// Newest unread `(comp, per-layer cpu+gpu breakdown)` from [`Self::gpu_timer`].
+    pending_layer_times: Option<(PrimPath, Vec<crate::gpu_timer::LayerRenderTime>)>,
     /// Worker renderers: frames go to the GPU a little at a time so the UI's
     /// frames are never queued behind a heavy one ([`Renderer::yield_to_ui`]).
     paced: bool,
@@ -784,7 +784,7 @@ impl Renderer {
             && let Some(sample) = timer.poll_latest(self.gpu.device())
         {
             self.gpu_times = sample.gpu;
-            self.pending_layer_times = Some((sample.comp, sample.total));
+            self.pending_layer_times = Some((sample.comp, sample.breakdown));
         }
     }
 
@@ -792,6 +792,23 @@ impl Renderer {
     /// newest completed `(comp, combined_cpu_plus_gpu_layer_times)` if any
     /// arrived since the last call.
     pub fn poll_layer_times(&mut self) -> Option<(PrimPath, Vec<(PrimPath, Duration)>)> {
+        self.harvest_gpu_times();
+        self.pending_layer_times.take().map(|(comp, entries)| {
+            (
+                comp,
+                entries
+                    .into_iter()
+                    .map(|e| (e.layer.clone(), e.total()))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Polls pending GPU timestamp readbacks without blocking and returns the
+    /// newest completed `(comp, per-layer CPU + GPU breakdown)` if any arrived.
+    pub fn poll_layer_render_times(
+        &mut self,
+    ) -> Option<(PrimPath, Vec<crate::gpu_timer::LayerRenderTime>)> {
         self.harvest_gpu_times();
         self.pending_layer_times.take()
     }
