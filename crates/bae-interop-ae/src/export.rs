@@ -319,6 +319,9 @@ fn kept_out_of_ae(prim_type: &str, attr: &str) -> bool {
             // What BAE read of a PSD's layer, which AE reads from the file:
             // whether to show its styles, and a type layer's text.
             | ("Asset", "psd:ignore_styles" | "psd:text" | "psd:text_origin")
+            // Cached text and format of data footage (JSON, CSV, TSV, mgJSON, JSX):
+            // AE reads the file from disk.
+            | ("Asset", bae_model::data::FORMAT | bae_model::data::SOURCE)
             // Where the middle of a 3D model is: a layer of it has it as its
             // Anchor Point. Where its only top node is: the layers have it. Its
             // animations, which AE finds in the file, and where BAE looks for
@@ -1400,6 +1403,8 @@ mod tests {
         assert!(!kept_out_of_ae("Effect", "state"));
         assert!(!kept_out_of_ae("Effect", "param:0050"));
         assert!(!kept_out_of_ae("Layer", "plugin:id"));
+        assert!(kept_out_of_ae("Asset", bae_model::data::FORMAT));
+        assert!(kept_out_of_ae("Asset", bae_model::data::SOURCE));
     }
 
     use super::*;

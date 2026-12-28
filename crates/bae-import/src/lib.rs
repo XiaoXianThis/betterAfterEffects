@@ -246,7 +246,10 @@ pub fn probe_file(
         if !seen.insert(path.to_path_buf()) {
             return;
         }
-        let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let text = std::fs::read(path).map(|b| {
+            let s = String::from_utf8_lossy(&b);
+            s.strip_prefix('\u{feff}').unwrap_or(&s).to_owned()
+        });
         let parsed = text
             .as_ref()
             .ok()

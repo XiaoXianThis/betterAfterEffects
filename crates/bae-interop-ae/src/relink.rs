@@ -283,6 +283,44 @@ pub(crate) fn mark_vector_footage(t: &mut PrimTree) {
     t.spec.attrs.insert("kind".into(), kind);
 }
 
+/// Loads data footage (JSON, CSV, TSV, mgJSON, JSX expression libraries) from
+/// the resolved file on disk into `kind = "data"`, `data:format` and
+/// `data:source`, matching BAE's direct import.
+pub(crate) fn load_data_footage(t: &mut PrimTree, file_path: Option<&str>) {
+    if string(t, "kind").as_deref() != Some("footage") {
+        return;
+    }
+    let Some(path) = file_path else {
+        return;
+    };
+    let Some((_, ext)) = file_name(path).rsplit_once('.') else {
+        return;
+    };
+    let Some(format) = bae_model::data::DataFormat::from_extension(ext) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned();
+    if bae_model::data::DataSource::parse(format, &text).is_err() {
+        return;
+    }
+    t.spec.attrs.insert(
+        "kind".into(),
+        AttrSpec::with_value(Value::Enum("data".into())),
+    );
+    t.spec.attrs.insert(
+        bae_model::data::FORMAT.into(),
+        AttrSpec::with_value(Value::String(format.token().into())),
+    );
+    t.spec.attrs.insert(
+        bae_model::data::SOURCE.into(),
+        AttrSpec::with_value(Value::String(text)),
+    );
+}
+
 /// An Illustrator or PDF file (by its extension; the path may be Windows').
 fn is_vector_file(path: &str) -> bool {
     file_name(path)
@@ -437,5 +475,39 @@ mod tests {
         assert!(!is_vector_file("/Users/me/clip.mov"));
         assert!(!is_vector_file("/Users/me/pdf"));
         assert!(!is_vector_file("/Users/me.ai/notes.txt"));
+    }
+
+    #[test]
+    fn data_footage_files_load_as_data_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "bae_relink_data_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsx = dir.join("lib.jsx");
+        std::fs::write(&jsx, "\u{feff}{\n  module: { answer() { return 42; } }\n}").unwrap();
+        let mut tree = PrimTree {
+            name: "lib_jsx".into(),
+            spec: bae_model::PrimSpec::default(),
+            children: Vec::new(),
+        };
+        tree.spec.attrs.insert(
+            "kind".into(),
+            AttrSpec::with_value(Value::Enum("footage".into())),
+        );
+        load_data_footage(&mut tree, Some(&jsx.to_string_lossy()));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(string(&tree, "kind").as_deref(), Some("data"));
+        assert_eq!(
+            string(&tree, bae_model::data::FORMAT).as_deref(),
+            Some("jsx")
+        );
+        assert_eq!(
+            string(&tree, bae_model::data::SOURCE).as_deref(),
+            Some("{\n  module: { answer() { return 42; } }\n}")
+        );
     }
 }

@@ -455,7 +455,7 @@ Number.prototype.toLocaleString = function (locales, options) {
 
 // ---- time ----
 function __compId() { return __env_c; }
-var __env_c = 0;
+var __env_c = 0, __env_l = 0, __env_p = "", __env_a = "";
 function timeToFrames(t, fps, isDuration) {
   if (t === undefined || fps === undefined) {
     var c = __compInfo(__env_c);
@@ -528,9 +528,15 @@ function __dataPath(p) {
   if (!(p instanceof Array)) throw new Error("dataValue: the data path must be an array of indices");
   return p.map(function (i) { return Number(i); });
 }
+// Evaluates a `.jsx` expression library (AE-ANI-466): a single JavaScript
+// object literal evaluated once per load in global non-strict scope.
+function __evalJsxData(text) {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  return (0, eval)("(\n" + text + "\n)");
+}
 Footage.prototype = {
   toString: function () { return "[object Footage]"; },
-  // Data-driven footage: JSON, CSV, TSV, mgJSON (AE 15+).
+  // Data-driven footage: JSON, CSV, TSV, mgJSON, JSX (AE 15+).
   __data: function () { if (!this.__fmt) throw new Error("Footage is not a data file"); },
   get sourceText() { this.__data(); return __h.dataText(this.name); },
   get sourceData() {
@@ -538,7 +544,12 @@ Footage.prototype = {
     var c = __dataCache[this.name];
     if (!c || c.id !== this.__dataId) {
       var text = __h.dataText(this.name);
-      var v = (this.__fmt === "json" || this.__fmt === "mgjson") ? JSON.parse(text) : undefined;
+      var v;
+      if (this.__fmt === "json" || this.__fmt === "mgjson") {
+        v = JSON.parse(text);
+      } else if (this.__fmt === "jsx") {
+        v = __evalJsxData(text);
+      }
       c = __dataCache[this.name] = { id: this.__dataId, v: v };
     }
     return c.v;
@@ -571,11 +582,23 @@ function __layerInfo(c, l) {
   }
   return layers[l] || (layers[l] = __h.layerInfo(c, l));
 }
+// Per-call dynamic globals so `.jsx` expression libraries (AE-ANI-466) see
+// the calling expression's comp, layer and property (AE requires `thisLayer.time`
+// inside `.jsx`, not bare `time`).
+Object.defineProperties(globalThis, {
+  thisComp: { get: function () { return new Comp(__env_c); }, configurable: true },
+  thisLayer: { get: function () { return Layer(__env_c, __env_l); }, configurable: true },
+  thisProperty: { get: function () { return __prop(__env_c, __env_l, __env_p, __env_a); }, configurable: true },
+});
 function __call(fn, c, l, prim, attr, t, seed, v) {
-  var saveNow = __now, saveC = __env_c, saveRng = __rng, saveGauss = __gauss, saveBase = __rngBase,
+  var saveNow = __now, saveC = __env_c, saveL = __env_l, saveP = __env_p, saveA = __env_a,
+    saveRng = __rng, saveGauss = __gauss, saveBase = __rngBase,
     saveOffset = __offset, saveTl = __timeless;
   __now = t;
   __env_c = c;
+  __env_l = l;
+  __env_p = prim;
+  __env_a = attr;
   __resetRandom(seed);
   try {
     var r = fn(c, l, prim, attr, t, v);
@@ -598,7 +621,8 @@ function __call(fn, c, l, prim, attr, t, seed, v) {
     }
     return __deepVal(r);
   } finally {
-    __now = saveNow; __env_c = saveC; __rng = saveRng; __gauss = saveGauss; __rngBase = saveBase;
+    __now = saveNow; __env_c = saveC; __env_l = saveL; __env_p = saveP; __env_a = saveA;
+    __rng = saveRng; __gauss = saveGauss; __rngBase = saveBase;
     __offset = saveOffset; __timeless = saveTl;
   }
 }
@@ -1540,6 +1564,7 @@ Layer.prototype = {
   get name() { return this.__info.name; },
   toString: function () { return this.name; },
   get index() { return this.__l + 1; },
+  get time() { return __now; },
   get inPoint() { return this.__info.inPoint; },
   get outPoint() { return this.__info.outPoint; },
   get startTime() { return this.__info.startTime; },
@@ -1715,6 +1740,41 @@ Layer.prototype = {
   toWorldVec: function (p, t) { return this.__xf(6, p, t); },
   fromCompToSurface: function (p, t) { return this.__xf(8, p, t); },
   fromWorldVec: function (p, t) { return this.__xf(7, p, t); },
+  // Global expression helpers also reachable as `thisLayer.*` inside `.jsx`
+  // libraries (AE-ANI-466).
+  get thisComp() { return new Comp(this.__c); },
+  get thisProject() { return __project(); },
+  get colorDepth() { return __h.projectInfo().bitsPerChannel; },
+  comp: comp,
+  footage: footage,
+  add: add,
+  sub: sub,
+  mul: mul,
+  div: div,
+  clamp: clamp,
+  dot: dot,
+  cross: cross,
+  normalize: normalize,
+  lookAt: lookAt,
+  degreesToRadians: degreesToRadians,
+  radiansToDegrees: radiansToDegrees,
+  linear: linear,
+  ease: ease,
+  easeIn: easeIn,
+  easeOut: easeOut,
+  rgbToHsl: rgbToHsl,
+  hslToRgb: hslToRgb,
+  hexToRgb: hexToRgb,
+  random: random,
+  gaussRandom: gaussRandom,
+  seedRandom: seedRandom,
+  noise: noise,
+  timeToFrames: timeToFrames,
+  framesToTime: framesToTime,
+  timeToTimecode: timeToTimecode,
+  timeToCurrentFormat: timeToCurrentFormat,
+  timeToNTSCTimecode: timeToNTSCTimecode,
+  timeToFeetAndFrames: timeToFeetAndFrames,
 };
 
 // ---- camera, light and material options (AE: layer.zoom, cameraOption.zoom …) ----

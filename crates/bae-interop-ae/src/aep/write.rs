@@ -1806,6 +1806,7 @@ impl Importer {
             "json" => data(*b"nosj"),
             "csv" => data(*b"\0vsc"),
             "tsv" => data(*b"\0vst"),
+            "jsx" => own(*b"\0JSX", 10, 1, 8, 3),
             _ => return None,
         })
     }
