@@ -4989,3 +4989,120 @@ fn one_of_ten_thousand_keyframes_takes_no_longer() {
         "{few:?}, {many:?}"
     );
 }
+
+/// Source Text keyframe `.value` via `key(i).value` and `nearestKey(t).value`
+/// returns the keyframe's text string on both the compiled fast path and JS.
+#[test]
+fn source_text_key_value_matches_javascript_in_fast_engine() {
+    let midi_expr = concat!(
+        r#"var keyIndex = 0; var enable = false; var keyTime = 0; "#,
+        r#"for (i = numKeys; i >= 1; i--) { "#,
+        r#"if (time >= key(i).time) { keyIndex = i; keyTime = key(i).time; if (time == key(i).time) enable = true; break; } "#,
+        r#"} "#,
+        r#"('{"index":' + keyIndex + ', "enable":' + enable + ', ' + (keyIndex > 0 ? key(keyIndex).value : '"keys":[]') + ', "time":' + keyTime.toFixed(3) + '}')"#,
+    );
+    let consumer_expr = concat!(
+        r#"var note = JSON.parse(thisComp.layer("MIDI").text.sourceText);"#,
+        r#"note.index > 0 ? note.keys[0] : 0"#,
+    );
+    let s = stage(|b| {
+        let midi = b.layer(MAIN, "MIDI", "text");
+        b.spec(
+            &midi,
+            "text:source",
+            AttrSpec {
+                keyframes: [
+                    (
+                        secs(1.0),
+                        Keyframe::hold(Value::TextDocument(Box::new(TextDocument::new(
+                            r#""keys":[64]"#,
+                            "Helvetica",
+                            48.0,
+                        )))),
+                    ),
+                    (
+                        secs(2.5),
+                        Keyframe::hold(Value::TextDocument(Box::new(TextDocument::new(
+                            r#""keys":[72,76]"#,
+                            "Helvetica",
+                            48.0,
+                        )))),
+                    ),
+                ]
+                .into(),
+                expression: Some(Expression::new(midi_expr)),
+                ..Default::default()
+            },
+        );
+        let out = b.layer(MAIN, "Out", "null");
+        b.expr(&out, "transform:rotation", 0.0, consumer_expr);
+        let near = b.layer(MAIN, "Near", "text");
+        b.spec(
+            &near,
+            "text:source",
+            AttrSpec {
+                keyframes: [
+                    (
+                        secs(0.0),
+                        Keyframe::hold(Value::TextDocument(Box::new(TextDocument::new(
+                            "first",
+                            "Helvetica",
+                            48.0,
+                        )))),
+                    ),
+                    (
+                        secs(2.0),
+                        Keyframe::hold(Value::TextDocument(Box::new(TextDocument::new(
+                            "second",
+                            "Helvetica",
+                            48.0,
+                        )))),
+                    ),
+                ]
+                .into(),
+                expression: Some(Expression::new("nearestKey(time).value")),
+                ..Default::default()
+            },
+        );
+    });
+    assert!(
+        bae_anim::expression_compiles(midi_expr),
+        "MIDI expression should run on the compiled fast path"
+    );
+    for compiled in [true, false] {
+        bae_anim::set_compiled_expressions(compiled);
+        for (t, want_rot, want_near) in [
+            (0.5, 0.0, "first"),
+            (1.5, 64.0, "second"),
+            (3.0, 72.0, "second"),
+        ] {
+            let ec = eval(&s, t);
+            assert!(
+                ec.errors.is_empty(),
+                "compiled={compiled} t={t}: {:?}",
+                ec.errors
+            );
+            let rot = ec
+                .layers
+                .iter()
+                .find(|l| &*l.name == "Out")
+                .unwrap()
+                .transform
+                .rotation
+                .z;
+            assert_eq!(rot, want_rot, "compiled={compiled} t={t}");
+            let near_txt = ec
+                .layers
+                .iter()
+                .find(|l| &*l.name == "Near")
+                .unwrap()
+                .text
+                .as_ref()
+                .unwrap()
+                .text
+                .as_str();
+            assert_eq!(near_txt, want_near, "compiled={compiled} t={t}");
+        }
+    }
+    bae_anim::set_compiled_expressions(true);
+}

@@ -1144,14 +1144,34 @@ impl fast::Env for FastEnv<'_, '_, '_> {
         self.keys().map_or(0, |keys| keys.curve.len())
     }
 
-    fn key(&self, index: usize) -> Option<(f64, fast::Nums)> {
+    fn key_time(&self, index: usize) -> Option<f64> {
         self.note(None);
-        let (t, v) = self.keys()?.get(index)?;
-        let mut v = nums(v);
-        if self.flat {
-            v.truncate(2);
+        let (t, _) = self.keys()?.get(index.checked_sub(1)?)?;
+        Some(t.as_seconds())
+    }
+
+    fn key_value(&self, index: usize) -> Option<fast::KeyVal> {
+        self.note(None);
+        let (_, v) = self.keys()?.get(index.checked_sub(1)?)?;
+        match v {
+            Value::TextDocument(doc) => Some(fast::KeyVal::Str(Arc::from(doc.text.as_str()))),
+            Value::String(s) => Some(fast::KeyVal::Str(Arc::from(s.as_str()))),
+            Value::Float(_)
+            | Value::Int(_)
+            | Value::Bool(_)
+            | Value::Time(_)
+            | Value::Vec2(_)
+            | Value::Vec3(_)
+            | Value::Color(_)
+            | Value::FloatList(_) => {
+                let mut v = nums(v);
+                if self.flat {
+                    v.truncate(2);
+                }
+                Some(fast::KeyVal::Nums(v))
+            }
+            _ => None,
         }
-        Some((t.as_seconds(), v))
     }
 
     fn nearest_key(&self, t: f64) -> Option<usize> {
