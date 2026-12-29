@@ -807,6 +807,16 @@ const BOLD_TEXT: &str = "ui-text-bold";
 const BOLD_CJK: &str = "ui-cjk-bold";
 /// The egui family of [`bold`].
 const BOLD_FAMILY: &str = "ui-bold";
+/// Bundled Ubuntu (Ubuntu Font Licence 1.0) for Latin letters & digits in UI
+/// text, with the system UI / CJK / symbol fonts as fallback.
+const UI_LATIN_FONT: &str = "ubuntu-regular";
+const UI_LATIN_BOLD_FONT: &str = "ubuntu-medium";
+const UI_LATIN_FONT_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Ubuntu-Regular.ttf");
+const UI_LATIN_BOLD_FONT_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Ubuntu-Medium.ttf");
+/// Bundled Source Code Pro Regular (SIL OFL 1.1) for monospace UI text such as
+/// the expression editor, with the system UI / CJK fonts as fallback.
+const MONO_FONT: &str = "source-code-pro";
+const MONO_FONT_BYTES: &[u8] = include_bytes!("../../../assets/fonts/SourceCodePro-Regular.ttf");
 
 /// The UI font's semibold weight at `size` (AE's bold labels), when the
 /// system has one and `ctx` uses the UI fonts.
@@ -821,8 +831,10 @@ pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(ui_font_definitions());
 }
 
-/// [`system_ui_fonts`] as egui's proportional and monospace families (the UI's
-/// monospace text also uses the system UI font, as AE does).
+/// Bundled Ubuntu (falling back to [`system_ui_fonts`] for CJK and symbols) as
+/// egui's proportional UI family, and bundled Source Code Pro (falling back to
+/// [`system_ui_fonts`]) as egui's monospace family (used by the expression
+/// editor).
 pub fn ui_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::empty();
     let mut names = Vec::new();
@@ -840,14 +852,35 @@ pub fn ui_font_definitions() -> FontDefinitions {
             names.push(font.name.to_owned());
         }
     }
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        defs.families.insert(family, names.clone());
-    }
-    if bold.iter().any(|n| n == BOLD_TEXT) {
-        bold.extend(names.iter().cloned());
-        defs.families
-            .insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
-    }
+    defs.font_data.insert(
+        UI_LATIN_FONT.to_owned(),
+        FontData::from_static(UI_LATIN_FONT_BYTES).into(),
+    );
+    defs.font_data.insert(
+        UI_LATIN_BOLD_FONT.to_owned(),
+        FontData::from_static(UI_LATIN_BOLD_FONT_BYTES).into(),
+    );
+    defs.font_data.insert(
+        MONO_FONT.to_owned(),
+        FontData::from_static(MONO_FONT_BYTES).into(),
+    );
+
+    let mut proportional = Vec::with_capacity(names.len() + 1);
+    proportional.push(UI_LATIN_FONT.to_owned());
+    proportional.extend(names.iter().cloned());
+    defs.families.insert(FontFamily::Proportional, proportional);
+
+    let mut mono = Vec::with_capacity(names.len() + 1);
+    mono.push(MONO_FONT.to_owned());
+    mono.extend(names.iter().cloned());
+    defs.families.insert(FontFamily::Monospace, mono);
+
+    let mut bold_family = Vec::with_capacity(bold.len() + names.len() + 1);
+    bold_family.push(UI_LATIN_BOLD_FONT.to_owned());
+    bold_family.extend(bold);
+    bold_family.extend(names);
+    defs.families
+        .insert(FontFamily::Name(BOLD_FAMILY.into()), bold_family);
     defs
 }
 
@@ -979,4 +1012,43 @@ fn the_title_bar_turns_light_with_the_light_appearance() {
         light.r() == light.g() && light.g() == light.b(),
         "{light:?}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_ubuntu_and_source_code_pro_fonts_are_wired() {
+    let defs = ui_font_definitions();
+    let prop = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .expect("proportional family");
+    assert_eq!(prop.first().map(String::as_str), Some(UI_LATIN_FONT));
+    assert!(defs.font_data.contains_key(UI_LATIN_FONT));
+    assert!(defs.font_data.contains_key(UI_LATIN_BOLD_FONT));
+
+    let mono = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .expect("monospace family");
+    assert_eq!(mono.first().map(String::as_str), Some(MONO_FONT));
+    assert!(defs.font_data.contains_key(MONO_FONT));
+
+    let ctx = Context::default();
+    apply(&ctx);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let font = FontId::monospace(12.0);
+        let narrow = ui
+            .painter()
+            .layout_no_wrap("iiii".into(), font.clone(), color::TEXT);
+        let wide = ui
+            .painter()
+            .layout_no_wrap("WWWW".into(), font, color::TEXT);
+        assert!(
+            (narrow.size().x - wide.size().x).abs() <= 0.1,
+            "expected uniform monospace advance: iiii={} vs WWWW={}",
+            narrow.size().x,
+            wide.size().x
+        );
+    });
+    out.textures_delta.clear();
 }
