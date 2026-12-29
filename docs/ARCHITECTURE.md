@@ -209,7 +209,7 @@ Stage ──► bae-anim 在时间 t 求值 ──► EvaluatedComp（这一帧�
 - 快捷键按工作区切换：动效工作区用 AE 键位（U、P/S/R/T、J/K、Alt+[ / ] 等），分镜工作区用 Ai 键位（V、A、P、Shift+M 等）。
 - 主题：默认深灰色，色值、字号、间距贴近 AE/Ai；图标自己绘制。
 - 中英文界面。中文术语按 Adobe 官方中文版译名。
-- 不内置中文字体（体积太大），界面使用系统字体（苹方、微软雅黑）。
+- 不内置中文字体（体积太大），中文与符号使用系统字体（苹方、微软雅黑等）；西文/数字内置 Ubuntu（`assets/fonts/Ubuntu-Regular.ttf` / `Ubuntu-Medium.ttf`，Ubuntu Font Licence 1.0），表达式编辑器等宽字体内置 Source Code Pro Regular（`assets/fonts/SourceCodePro-Regular.ttf`，SIL OFL 1.1）。
 
 ### 界面流畅优先
 
@@ -259,14 +259,14 @@ Stage ──► bae-anim 在时间 t 求值 ──► EvaluatedComp（这一帧�
 
 | 项目 | 上限 |
 |---|---|
-| macOS arm64 应用包（解压后） | 40 MB |
-| Windows x64 程序及依赖（解压后） | 53 MB（2026-11-23 从 40 MB 调到 52 MB，2026-12-29 随可执行文件再加 1 MB） |
-| 安装包（压缩后） | 20 MB |
+| macOS arm64 应用包（解压后） | 74 MB（2026-12-29 随本体上限 +30 MB 从 44 MB 调整） |
+| Windows x64 程序及依赖（解压后） | 82 MB（2026-12-29 随本体上限 +30 MB 从 52 MB 调整） |
+| 安装包（压缩后） | 50 MB（2026-12-29 从 20 MB 调整） |
 | bae-hub 二进制 | 15 MB |
 | M0 阶段应用本体 | 15 MB |
 | M1 起应用本体（可执行文件） | 30 MB（2026-11-20 调整：模型、MCP、界面、音频、渲染陆续接入；上面的应用包和安装包上限不变） |
 | M1 和 0.0.1 期间应用本体（可执行文件） | 32 MB（2026-11-21 临时放宽，见下面的说明；已被下一行取代） |
-| 0.0.1 之后应用本体（可执行文件） | Windows 51 MB，macOS 42 MB（2026-11-23 用户放宽到 50 和 38，后来的几次见下面的说明） |
+| 0.0.1 之后应用本体（可执行文件） | Windows 80 MB，macOS 72 MB（2026-12-29 用户放宽 +30 MB，见下面的说明） |
 
 - release 配置：`lto = "fat"`、`codegen-units = 1`、`strip = true`；性能热点 crate 用 `opt-level = 3`，界面等冷 crate 可以单独设成 `opt-level = "s"`。
 - 不打包：Chromium/CEF、Node.js、Qt、FFmpeg、OpenColorIO、OpenUSD、中文字体。
@@ -284,6 +284,7 @@ Stage ──► bae-anim 在时间 t 求值 ──► EvaluatedComp（这一帧�
 - **2026-12-22 macOS 38 → 40 MiB**（应用包 40 → 42 MiB，只在报告里提示；Windows 上限不变）：0.2 的功能合完后 macOS 是 37.73 MiB（本机 `cargo xtask size`），离上限 0.27 MiB，发布前的修复可能让打包直接失败。从 12-20 清理完的 34.12 MiB 起多了 3.6 MiB。其间合进来的大功能（没有逐项量过各占多少）：操控、绘画、基本图形、摄像机跟踪和 Roto 重写、自绘插件控件、`.aep` 的 71 种素材格式等；没有加新的运行时。38 MiB 当时是按“macOS 约为 Windows 的 0.75 倍”折算的，现在实际是 0.85 倍（37.73 / 44.45 MiB）；40 MiB 仍在用户给的 50 MB 以内。这仍是上限，不是目标：0.2 之后按 `cargo bloat` 再清一轮（12-20 那轮四批省了 3.24 MiB），新加的冷路径 crate 用 `opt-level = "s"`。
 - **2026-12-23 macOS 40 → 42 MiB**（应用包 42 → 44 MiB，只在报告里提示；Windows 上限不变）：`apps/bae` 从 `opt-level = "s"` 改成 2。`lto = "fat"` 时，各个 crate 先不做循环的向量化，留到链接时把整个程序一起优化，用的是可执行文件自己那个包的级别。12-20 改成 `"s"` 以后，**所有** crate 的热点循环都没有用上向量指令，不只是界面；0.2.0 也是这样发布的。当时只量了界面的帧时间（多 0–5%），没有量导出和解码。改成 2 以后约多 1.4 MiB，每帧的处理器用时：4K EXR 序列少 17%，200 个文字图层少 10%，200 个预合成少 12%（和 0.2.0 比，M6）。3 和 2 一样快，再大 1 MiB。标了 `"s"` 的冷路径 crate 不变，它们的函数仍按体积优化。以后调这个级别，要同时量导出、解码和播放。
 - **2026-12-29 Windows 50 → 51 MiB**（解压后的程序 52 → 53 MiB，只在报告里提示；macOS 上限不变）：用户定的，只放这 1 MiB，不许滥用。0.2.7 收到 FX Console 这类常驻插件和 ProRes 导出时，`bae.exe` 是 49.50 MiB。不为此收新功能，每个 PR 照旧按上面的规则看体积。
+- **2026-12-29 用户放宽上限 +30 MiB**（应用本体：macOS 42 → 72 MiB、Windows 50 → 80 MiB；解压后应用包：macOS 44 → 74 MiB、Windows 52 → 82 MiB；安装包：20 → 50 MiB，同步更新 `tools/size-budget/budget.toml`）：为后续功能迭代与轻量内置资源（如内置的 Ubuntu 西文 UI 字体与 Source Code Pro 等宽字体，合计约 0.88 MB）留出充足余量。不打包大型运行时与单个 PR 增加超过 0.3 MiB 需说明理由和去浪费措施的规则仍照旧。
 
 ### 性能基准（由 `render/compositor` 建立，CI 记录趋势）
 

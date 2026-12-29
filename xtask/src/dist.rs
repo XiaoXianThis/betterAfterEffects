@@ -43,6 +43,11 @@ and is packaged with --for-trying-updates alone.
 /// open-source color themes the UI skins follow (MIT).
 const THIRD_PARTY_NOTICES: &[(&str, &str)] = &[
     ("tools/media/FFmpeg.txt", "FFmpeg.txt"),
+    (
+        "assets/fonts/SourceCodePro-OFL.txt",
+        "Source-Code-Pro/OFL.txt",
+    ),
+    ("assets/fonts/Ubuntu-UFL.txt", "Ubuntu-Font/UFL.txt"),
     ("assets/icons/spectrum/LICENSE", "Spectrum-Icons/LICENSE"),
     (
         "assets/icons/spectrum/COPYRIGHT",
@@ -1263,6 +1268,8 @@ mod tests {
                 "ThirdPartyNotices/",
                 "ThirdPartyNotices/FFmpeg.txt",
                 "ThirdPartyNotices/OpenColorIO-Configs.txt",
+                "ThirdPartyNotices/Source-Code-Pro/",
+                "ThirdPartyNotices/Source-Code-Pro/OFL.txt",
                 "ThirdPartyNotices/Spectrum-Icons/",
                 "ThirdPartyNotices/Spectrum-Icons/COPYRIGHT",
                 "ThirdPartyNotices/Spectrum-Icons/LICENSE",
@@ -1270,6 +1277,8 @@ mod tests {
                 "ThirdPartyNotices/Spectrum-Icons/README.md",
                 "ThirdPartyNotices/UI-Skins/",
                 "ThirdPartyNotices/UI-Skins/NOTICE",
+                "ThirdPartyNotices/Ubuntu-Font/",
+                "ThirdPartyNotices/Ubuntu-Font/UFL.txt",
                 "ThirdPartyNotices/ufbx.txt",
                 "bae-aex-runner.exe",
                 "bae.exe",
