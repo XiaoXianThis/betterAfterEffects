@@ -77,6 +77,16 @@ const KERNELS: &[(&str, &[&str], &str)] = &[
         "the pixels a pixel covers, within the source, and 16 shutter samples",
     ),
     ("wave_color", &["warp"], "4 x 4 samples at most"),
+    (
+        "bae.effects.audio_visual.line",
+        &["draw_line"],
+        "strictly monotone index sweep bounded by the CPU-clamped sample count (<= 44100)",
+    ),
+    (
+        "bae.effects.audio_visual.tiled",
+        &["draw_tiled"],
+        "bounded by each tile's CPU-built segment count",
+    ),
 ];
 
 /// Whether every loop of the kernel surely ends.

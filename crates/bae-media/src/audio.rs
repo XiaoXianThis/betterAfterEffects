@@ -288,6 +288,7 @@ fn ts_from_frames(
 /// only if the container or audio codec was rejected by the native reader.
 pub struct FileAudio {
     backend: Reader,
+    visual_cache: Option<Box<crate::visual_audio::ResampleCache>>,
 }
 
 enum Reader {
@@ -307,13 +308,22 @@ impl FileAudio {
                 Reader::Component(Box::new(crate::component::Sound::open(path)?))
             }
         };
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            visual_cache: None,
+        })
     }
     pub(crate) fn read_window(&mut self, start: u64, count: u64) -> Result<&[f32], MediaError> {
         match &mut self.backend {
             Reader::Native(reader) => reader.read_window(start, count),
             Reader::Component(reader) => reader.read_window(start, count),
         }
+    }
+    pub(crate) fn take_visual_cache(&mut self) -> Box<crate::visual_audio::ResampleCache> {
+        self.visual_cache.take().unwrap_or_default()
+    }
+    pub(crate) fn put_visual_cache(&mut self, cache: Box<crate::visual_audio::ResampleCache>) {
+        self.visual_cache = Some(cache);
     }
 }
 impl std::fmt::Debug for FileAudio {
@@ -352,6 +362,8 @@ struct NativeAudio {
     time_base: Option<symphonia::core::units::TimeBase>,
     /// Decoded samples (interleaved) starting at sample frame `start`.
     window: Vec<f32>,
+    /// Reusable packet scratch buffer for encoder-delay trimming.
+    scratch: Vec<f32>,
     start: u64,
     /// No packets left.
     at_end: bool,
@@ -423,6 +435,7 @@ impl NativeAudio {
             track_id,
             time_base,
             window: Vec::new(),
+            scratch: Vec::new(),
             start: 0,
             at_end: false,
             priming,
@@ -503,22 +516,25 @@ impl NativeAudio {
                 Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
                 Err(e) => return Err(MediaError::decode(&self.path, e)),
             };
-            let mut samples = vec![0.0_f32; decoded.samples_interleaved()];
-            decoded.copy_to_slice_interleaved(&mut samples);
-            if self.window.is_empty() {
-                // The packet's time stamp positions the window (after a seek
-                // the first packet may start before the requested frame).
-                // Frames before 0 are encoder delay.
-                if pts < 0 {
-                    let skip = ((-pts) as usize * self.channels()).min(samples.len());
-                    samples.drain(..skip);
-                    if samples.is_empty() {
-                        continue;
-                    }
+            let n = decoded.samples_interleaved();
+            if self.window.is_empty() && pts < 0 {
+                // Frames before 0 are encoder delay: decode into reusable scratch and trim.
+                self.scratch.resize(n, 0.0);
+                decoded.copy_to_slice_interleaved(&mut self.scratch);
+                let skip = ((-pts) as usize * self.channels()).min(n);
+                if skip >= n {
+                    continue;
                 }
+                self.start = 0;
+                self.window.extend_from_slice(&self.scratch[skip..]);
+                return Ok(());
+            }
+            if self.window.is_empty() {
                 self.start = pts.max(0) as u64;
             }
-            self.window.extend_from_slice(&samples);
+            let old_len = self.window.len();
+            self.window.resize(old_len + n, 0.0);
+            decoded.copy_to_slice_interleaved(&mut self.window[old_len..]);
             return Ok(());
         }
     }
