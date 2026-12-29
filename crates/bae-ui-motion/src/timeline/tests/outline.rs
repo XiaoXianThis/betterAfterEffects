@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn outline_follows_ae_metrics() {
     // Positions measured on AE 26's Timeline: the Shy switch at x 275, the
-    // expand arrow at x 76 (left of the label), rows 17 points apart.
+    // expand arrow at x 76 (left of the label), rows 20 points apart.
     let mut h = H::new();
     let comp = h.comp.clone();
     let solid = h.layer.clone();
@@ -18,7 +18,7 @@ fn outline_follows_ae_metrics() {
             .map(|(_, r)| r.center().y)
             .unwrap()
     };
-    assert_eq!((bar(&tl, &solid) - bar(&tl, &other)).abs(), 17.0);
+    assert_eq!((bar(&tl, &solid) - bar(&tl, &other)).abs(), 20.0);
     let y = bar(&tl, &solid);
     let r = h.click(&mut tl, pos2(275.0, y), Modifiers::NONE);
     h.apply(&r);
@@ -126,5 +126,45 @@ fn a_property_someone_else_is_changing_is_marked() {
         labels.iter().filter(|l| **l == tip).count(),
         2,
         "the Position row and the layer's row: {labels:?}"
+    );
+}
+
+/// The Timeline header's current-time readout sits on the left of the header
+/// and must not be clipped by the time ruler's clip rect.
+#[test]
+fn header_timecode_is_not_clipped_by_ruler() {
+    let h = H::new();
+    let mut tl = TimelinePanel::default();
+    let id = PanelId::new("timeline");
+    let mut requests = PanelRequests::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(h.width, 800.0))),
+        time: Some(0.0),
+        ..Default::default()
+    };
+    let mut out = h.ctx.run_ui(raw, |ui| {
+        let mut cx = PanelContext::new(
+            &id,
+            "timeline",
+            &h.stage,
+            &h.author,
+            &h.resources,
+            &mut requests,
+        );
+        tl.ui(ui, &mut cx);
+    });
+    out.textures_delta.clear();
+    let visible_tc = out.shapes.iter().any(|cs| {
+        if let egui::Shape::Text(t) = &cs.shape
+            && t.galley.text() == "0:00:00:00"
+        {
+            cs.clip_rect.intersects(t.visual_bounding_rect())
+        } else {
+            false
+        }
+    });
+    assert!(
+        visible_tc,
+        "header timecode must intersect its clip rect to be visible"
     );
 }

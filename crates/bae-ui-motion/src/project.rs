@@ -310,6 +310,30 @@ fn name_text(
     p.galley(pos - vec2(0.0, galley.size().y / 2.0), galley, color);
 }
 
+/// Solid's display color on a Project `Asset` item (`ItemKind::Solid`).
+fn solid_color_of(stage: &Stage, path: &PrimPath) -> Option<egui::Color32> {
+    let v = stage.prim(path)?;
+    match query::static_value(&v, "solid_color") {
+        Some(Value::Color(c)) => {
+            let u = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some(egui::Color32::from_rgb(u(c[0]), u(c[1]), u(c[2])))
+        }
+        _ => None,
+    }
+}
+
+/// Solid color swatch icon in the Project panel (AE 26): a filled square with a
+/// subtle frame so black and dark-gray solids remain legible on dark panels.
+fn paint_solid_swatch(p: &egui::Painter, rect: Rect, fill: egui::Color32) {
+    p.rect_filled(rect, 0.0, fill);
+    p.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x46, 0x46, 0x46)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// AE 26: 18 pt rows, each above a 1 pt line.
 const ROW_H: f32 = 19.0;
 
@@ -467,15 +491,34 @@ impl ProjectPanel {
             } else {
                 p.rect_filled(thumb, 1.0, color::FIELD);
             }
-            let icon = match item_kind(stage, path) {
-                Some(ItemKind::Comp) => Icon::Composition,
-                Some(ItemKind::Folder) => Icon::Folder,
-                _ => Icon::Footage,
-            };
-            // AE: a missing item's thumbnail is its colour bars.
+            let kind = item_kind(stage, path);
+            // AE: a missing item's thumbnail is its colour bars; a solid fills
+            // an aspect-fitted swatch in the preview box.
             if self.unavailable.contains_key(path) {
                 crate::footage_status::paint_icon(p, thumb.shrink(1.0));
+            } else if kind == Some(ItemKind::Solid) {
+                let fill = solid_color_of(stage, path).unwrap_or(color::ICON);
+                let inner = thumb.shrink(2.0);
+                let aspect = stage
+                    .prim(path)
+                    .and_then(|v| {
+                        let w = query::static_value(&v, "width").and_then(|v| v.as_f64())?;
+                        let h = query::static_value(&v, "height").and_then(|v| v.as_f64())?;
+                        (w > 0.0 && h > 0.0).then_some((w / h) as f32)
+                    })
+                    .unwrap_or(inner.width() / inner.height());
+                let size = if inner.width() / inner.height() > aspect {
+                    vec2((inner.height() * aspect).max(4.0), inner.height())
+                } else {
+                    vec2(inner.width(), (inner.width() / aspect).max(4.0))
+                };
+                paint_solid_swatch(p, Rect::from_center_size(inner.center(), size), fill);
             } else {
+                let icon = match kind {
+                    Some(ItemKind::Comp) => Icon::Composition,
+                    Some(ItemKind::Folder) => Icon::Folder,
+                    _ => Icon::Footage,
+                };
                 icons::paint(
                     p,
                     Rect::from_center_size(thumb.center(), vec2(20.0, 20.0)),
@@ -931,19 +974,26 @@ impl Panel for ProjectPanel {
                         }
                     }
                     x += 14.0;
-                    let icon = match row.kind {
-                        ItemKind::Folder => Icon::Folder,
-                        ItemKind::Comp => Icon::Composition,
-                        ItemKind::Footage | ItemKind::Solid => Icon::Footage,
-                    };
                     let p = ui.painter();
                     let icon_rect = Rect::from_center_size(pos2(x + 9.5, rect.center().y), vec2(15.0, 15.0));
                     // AE: footage that cannot be shown has the colour-bars
-                    // icon and an italic name.
+                    // icon and an italic name; solids show their color swatch.
                     let unavailable = unavailable.get(&row.path);
                     if unavailable.is_some() {
                         crate::footage_status::paint_icon(p, icon_rect);
+                    } else if row.kind == ItemKind::Solid {
+                        let fill = solid_color_of(stage, &row.path).unwrap_or(color::ICON);
+                        paint_solid_swatch(
+                            p,
+                            Rect::from_center_size(icon_rect.center(), vec2(12.0, 12.0)),
+                            fill,
+                        );
                     } else {
+                        let icon = match row.kind {
+                            ItemKind::Folder => Icon::Folder,
+                            ItemKind::Comp => Icon::Composition,
+                            ItemKind::Footage | ItemKind::Solid => Icon::Footage,
+                        };
                         icons::paint(p, icon_rect, icon, color::ICON);
                     }
                     x += 21.0;

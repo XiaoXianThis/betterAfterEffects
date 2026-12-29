@@ -13,6 +13,7 @@
 mod columns;
 mod dialogs;
 mod drags;
+mod expr_dialog;
 mod header;
 mod keys;
 mod layer_bar;
@@ -73,8 +74,8 @@ pub(crate) use switches::has_switch;
 // Registration contract of the footage optical-flow backend.
 const FRAME_INTERPOLATOR_ID: &str = "bae.render/frame-interpolator";
 
-/// Row height and switch cell width: AE 26's (17 and about 15 points).
-const ROW_H: f32 = 17.0;
+/// Row height and switch cell width: AE 26's (20 and about 15 points).
+const ROW_H: f32 = 20.0;
 /// AE 26: a 31 pt header over a 1 pt line, 18 pt column titles over a line.
 const HEAD_H: f32 = 32.0;
 const COLS_H: f32 = 19.0;
@@ -83,8 +84,6 @@ const FOOT_H: f32 = 19.0;
 /// three rows; a shorter panel scrolls.
 const MIN_PANEL_H: f32 = HEAD_H + COLS_H + FOOT_H + 3.0 * ROW_H;
 const SW: f32 = 15.0;
-/// Rows an expression field grows to.
-const MAX_EXPR_LINES: usize = 30;
 /// Left inset of the Parent & Link title and pick whip.
 const PARENT_PAD: f32 = 6.0;
 /// Left padding of the time graph so frame 0 is not on the edge.
@@ -495,11 +494,8 @@ pub struct TimelinePanel {
     /// Edit ▸ Find: focus the search field next frame.
     focus_search: bool,
     comment_edit: Option<(PrimPath, String)>,
-    /// Expression sources being edited, by `path.attr`.
-    /// The expression field being edited: its text, and the stored source it
-    /// started from (a pick whip or the language menu changing the stored
-    /// expression meanwhile replaces the text).
-    expr_edit: Option<(PrimPath, String, String, String)>,
+    /// Floating Expression Editor popup (if open).
+    expr_popup: Option<expr_dialog::ExprPopup>,
     /// The field being edited: its text and selection (chars), for the pick whip
     /// and the language menu, which take its focus.
     expr_caret: Option<(PrimPath, String, String, std::ops::Range<usize>)>,
@@ -1213,64 +1209,6 @@ impl TimelinePanel {
         out
     }
 
-    /// Multi-line expressions take one row per line (the text being edited, else
-    /// the expression; at most [`MAX_EXPR_LINES`]).
-    fn expression_lines(
-        &self,
-        stage: &Stage,
-        rows: Arc<[Row]>,
-        ui: &Ui,
-        resources: &bae_app::Resources,
-        width: f32,
-    ) -> Arc<[Row]> {
-        if !rows
-            .iter()
-            .any(|r| matches!(r.kind, RowKind::Expression { .. }))
-        {
-            return rows;
-        }
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            let RowKind::Expression { path, attr, .. } = &row.kind else {
-                out.push(row.clone());
-                continue;
-            };
-            let stored = query::attr_spec(stage, path, attr).and_then(|s| s.expression.as_ref());
-            let source = match &self.expr_edit {
-                Some((p, a, buf, base))
-                    if p == path && a == attr && stored.is_some_and(|e| e.source == *base) =>
-                {
-                    buf.as_str()
-                }
-                _ => stored.map_or("", |e| e.source.as_str()),
-            };
-            let height = crate::expr_menu::field_height(ui, resources, source, width);
-            let hard_lines = source.bytes().filter(|c| *c == b'\n').count() + 1;
-            let lines = ((height / ROW_H).ceil() as usize)
-                .max(hard_lines)
-                .min(MAX_EXPR_LINES);
-            let error_line = stored.is_some_and(|e| {
-                e.enabled
-                    && crate::expr_menu::inline_error(ui, resources, path, attr, source, &e.source)
-                        .is_some()
-            });
-            let lines = lines + usize::from(error_line);
-            for line in 0..lines {
-                out.push(Row {
-                    kind: RowKind::Expression {
-                        path: path.clone(),
-                        attr: attr.clone(),
-                        line,
-                        lines,
-                    },
-                    layer_index: row.layer_index,
-                    depth: row.depth,
-                });
-            }
-        }
-        out.into()
-    }
-
     fn toggle(&mut self, id: &str) {
         if !self.expanded.remove(id) {
             self.expanded.insert(id.to_owned());
@@ -1784,7 +1722,6 @@ impl TimelinePanel {
             }
             self.rows(stage, &layers, &s)
         };
-        let rows = self.expression_lines(stage, rows, ui, cx.resources, graph_body.width() - 8.0);
         if let Some(m) = ui.input(|i| i.pointer.primary_pressed().then_some(i.modifiers)) {
             self.press_mods = m;
         }
@@ -1910,6 +1847,18 @@ impl TimelinePanel {
             cx.resources,
             ui.ctx(),
         );
+        let max_layer_render_time =
+            if self.columns.visible(Column::RenderTime) && cols.on_screen(Column::RenderTime) {
+                let s = session.lock();
+                s.layer_times
+                    .iter()
+                    .filter(|(p, _)| info.path.is_prefix_of(p))
+                    .map(|(_, d)| *d)
+                    .max()
+                    .unwrap_or(std::time::Duration::ZERO)
+            } else {
+                std::time::Duration::ZERO
+            };
         let scrolled = area.show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
             let mut outline = ui.new_child(egui::UiBuilder::new().id_salt("outline_rows"));
             let mut clip = ui.clip_rect();
@@ -1950,6 +1899,7 @@ impl TimelinePanel {
                     &layers,
                     &unavailable,
                     &parent_items,
+                    max_layer_render_time,
                     &mut key_rects,
                 );
                 if !matches!(row.kind, RowKind::Layer) {
@@ -2281,11 +2231,13 @@ impl TimelinePanel {
         // Keyframe dialogs (modal; Enter and Esc are theirs).
         let dialog_open = session.lock().key_dialog.is_some();
         dialogs::show(ui.ctx(), cx, &session);
+        self.show_expr_popup(ui.ctx(), cx, &session);
 
         // AE: Enter (Return) renames the selected layer (the topmost one when
         // several are selected); not the Enter that just committed a rename.
         if cx.focused
             && !dialog_open
+            && self.expr_popup.is_none()
             && !renaming_before
             && self.rename.is_none()
             && self.rename_group.is_none()

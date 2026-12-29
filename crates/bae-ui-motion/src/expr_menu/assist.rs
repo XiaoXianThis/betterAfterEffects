@@ -334,7 +334,7 @@ pub(crate) fn show(
                                     for (i, &s) in hits.iter().enumerate() {
                                         let option = ui.selectable_label(
                                             i == state.selected,
-                                            function_name(s),
+                                            egui::RichText::new(function_name(s)).monospace(),
                                         );
                                         if i == state.selected && previous_selection != i {
                                             option.scroll_to_me(None);

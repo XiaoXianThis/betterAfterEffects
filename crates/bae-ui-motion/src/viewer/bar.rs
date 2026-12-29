@@ -48,7 +48,7 @@ fn field(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
         );
         let chev = Rect::from_center_size(
             pos2(rect.right() - 11.0, rect.center().y),
-            Vec2::splat(14.0),
+            Vec2::splat(12.0),
         );
         icons::paint(p, chev, Icon::ChevronDown, ink);
     }

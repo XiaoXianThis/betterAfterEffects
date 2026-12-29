@@ -32,6 +32,9 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("BAE does not support {name}", "BAE 不支持 {name}"),
     ("BAE built-in effect", "BAE 内置效果"),
     ("Not available in BAE yet", "BAE 暂不支持"),
+    ("Effect Info", "效果信息"),
+    ("Color depth", "颜色深度"),
+    ("GPU Accelerated", "GPU 加速"),
     // AE 26 zh_CN ($$$/AE/EGG/LStr/1926).
     (
         "Effects cannot be applied to lights or cameras.",

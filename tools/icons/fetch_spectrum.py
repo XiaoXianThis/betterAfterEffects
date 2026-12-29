@@ -8,9 +8,9 @@ disk; files are read from the tarball in memory.
 
     python3 tools/icons/fetch_spectrum.py   # then: python3 tools/icons/build_icons.py
 
-Workflow icons are copied byte for byte. UI icons ship as React components, so
-their path data for the medium scale is written into a small SVG wrapper (an
-18×18 viewBox with the glyph centered); that wrapper is a modification and is
+Workflow icons are copied byte for byte. UI icons ship as React components, so their path data for the medium scale is
+written into a small SVG wrapper (a 13×13 viewBox for chevrons, 18×18 for
+checkmark/cross, with the glyph centered); that wrapper is a modification and is
 listed in `assets/icons/spectrum/README.md`, as are the tool-group variants in
 `modified/` (a Spectrum glyph scaled down plus a small badge).
 """
@@ -74,6 +74,7 @@ WORKFLOW_24 = ["Graphic", "VideoOutline", "VectorDraw", "Box", "MovieCamera", "D
 # Spectrum 1 UI icons (React components in src/), medium scale.
 UI = ["CheckmarkMedium", "ChevronDownMedium", "ChevronLeftMedium", "ChevronRightMedium", "CrossMedium"]
 UI_BOX = 18
+UI_CHEVRON_BOX = 13
 
 
 def fetch(pkg):
@@ -99,14 +100,15 @@ def ui_svg(source, name):
     if not m:
         sys.exit(f"{name}: no medium path")
     d = m.group(1)
+    box = UI_CHEVRON_BOX if name.startswith("Chevron") else UI_BOX
     pts = [p for sp in build_icons.parse_path(d) for p in build_icons.flatten(sp)]
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    dx = round((UI_BOX - (max(xs) - min(xs))) / 2 - min(xs), 3)
-    dy = round((UI_BOX - (max(ys) - min(ys))) / 2 - min(ys), 3)
+    dx = round((box - (max(xs) - min(xs))) / 2 - min(xs), 3)
+    dy = round((box - (max(ys) - min(ys))) / 2 - min(ys), 3)
     return (
         f"<!-- {name} (medium) from {UI_PKG[0]}@{UI_PKG[1]}, Apache-2.0. Modified by BAE: "
-        f"path data wrapped in a {UI_BOX}x{UI_BOX} SVG, glyph centered. -->\n"
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {UI_BOX} {UI_BOX}">'
+        f"path data wrapped in a {box}x{box} SVG, glyph centered. -->\n"
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {box} {box}">'
         f'<path transform="translate({dx} {dy})" d="{d}"/></svg>\n'
     )
 

@@ -11,10 +11,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::{path::PathBuf, sync::Arc};
 
-use bae_ui::theme::color;
+use bae_ui::a11y::Accessible as _;
+use bae_ui::icons::{self, Icon};
+use bae_ui::theme::{self, color};
 use bae_ui::widgets;
 use bae_ui::{Invocation, Panel, PanelContext, TabInfo, tr};
-use egui::{Sense, Ui};
+use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+/// AE 26 Effects & Presets row height: 18 pt body over a 1 pt separator rule.
+const ROW_H: f32 = 19.0;
+/// Per-level tree indentation (points).
+const TREE_INDENT: f32 = 14.0;
 
 use super::EffectDrag;
 use crate::actions;
@@ -36,6 +43,8 @@ pub struct EffectsPanel {
     fold: i32,
     /// Scroll the selection into view.
     reveal: bool,
+    #[cfg(test)]
+    pub(super) last_search: Option<Rect>,
 }
 
 /// A row of the list.
@@ -124,25 +133,141 @@ fn project_depth(stage: &bae_model::Stage) -> u8 {
     }
 }
 
+/// Paint the bottom rule shared by every row in the Effects & Presets list.
+fn paint_row_rule(ui: &Ui, rect: Rect) {
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, color::SEPARATOR),
+    );
+}
+
+/// AE 26 bit-depth badge (`32` or `16`) drawn before an effect name.
+fn paint_depth_badge(ui: &Ui, left: f32, cy: f32, tag: &str, fill: Color32, bg: Color32) {
+    let badge = Rect::from_min_size(pos2(left, cy - 5.5), vec2(14.0, 11.0));
+    ui.painter().rect_filled(badge, 1.5, fill);
+    let font = theme::bold(ui.ctx(), 8.5).unwrap_or_else(|| theme::font(8.5));
+    ui.painter()
+        .text(badge.center(), Align2::CENTER_CENTER, tag, font, bg);
+}
+
+/// Multi-line tooltip for the right-hand `(i)` info icon on an effect row.
+fn effect_info_tooltip(row: &Row, implemented: bool) -> String {
+    let mut depths = Vec::new();
+    if row.capabilities & 1 != 0 {
+        depths.push("8");
+    }
+    if row.capabilities & 2 != 0 {
+        depths.push("16");
+    }
+    if row.capabilities & 4 != 0 {
+        depths.push("32");
+    }
+    let mut lines = vec![format!("{} ({})", row.name, row.match_name)];
+    if !depths.is_empty() {
+        lines.push(format!("{}: {} bpc", tr("Color depth"), depths.join(" / ")));
+    }
+    if row.capabilities & 8 != 0 {
+        lines.push(tr("GPU Accelerated").to_owned());
+    }
+    if !implemented {
+        lines.push(tr("Not available in BAE yet").to_owned());
+    }
+    lines.join("\n")
+}
+
 impl EffectsPanel {
-    /// A folder's row, `label` as shown; whether what is in it is drawn.
-    fn preset_folder(&mut self, ui: &mut Ui, key: &str, label: &str, searching: bool) -> bool {
+    /// A full-width collapsible category or folder row (AE 26 look).
+    fn tree_folder_row(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        label: &str,
+        depth: usize,
+        searching: bool,
+    ) -> bool {
         let mut open = searching || self.open.contains(key);
-        ui.horizontal(|ui| {
-            let toggle = widgets::disclosure(ui, &mut open).clicked();
-            let label = ui.selectable_label(false, label).clicked();
-            if label {
-                open = !open;
+        let avail = ui.available_width().max(1.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(avail, ROW_H), Sense::click());
+        let resp = resp.labeled_toggle(egui::WidgetType::CollapsingHeader, label, open);
+        if ui.is_rect_visible(rect) {
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, color::HOVER);
             }
-            if !searching && (toggle || label) {
-                if open {
-                    self.open.insert(key.to_owned());
-                } else {
-                    self.open.remove(key);
-                }
+            paint_row_rule(ui, rect);
+            let cy = rect.center().y;
+            let chev_x = rect.left() + 10.0 + depth as f32 * TREE_INDENT;
+            let chev = Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(12.0));
+            let icon = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let chev_ink = if resp.hovered() {
+                color::TEXT_STRONG
+            } else {
+                color::ICON
+            };
+            icons::paint(ui.painter(), chev, icon, chev_ink);
+            let text_x = chev_x + 8.0;
+            widgets::clipped_text(
+                ui.painter(),
+                pos2(text_x, cy),
+                label,
+                theme::body(),
+                color::TEXT,
+                (rect.right() - text_x - 6.0).max(0.0),
+            );
+        }
+        if !searching && resp.clicked() {
+            open = !open;
+            if open {
+                self.open.insert(key.to_owned());
+            } else {
+                self.open.remove(key);
             }
-        });
+        }
         searching || open
+    }
+
+    /// A full-width preset leaf row with selection, hover, drag and bottom rule.
+    fn preset_leaf_row(
+        &self,
+        ui: &mut Ui,
+        label: &str,
+        depth: usize,
+        selected: bool,
+        search_id: egui::Id,
+    ) -> egui::Response {
+        let avail = ui.available_width().max(1.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(avail, ROW_H), Sense::click_and_drag());
+        let resp = resp.labeled_toggle(egui::WidgetType::SelectableLabel, label, selected);
+        if ui.is_rect_visible(rect) {
+            if selected {
+                ui.painter().rect_filled(rect, 0.0, color::ROW_SELECTED);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, color::HOVER);
+            }
+            paint_row_rule(ui, rect);
+            let text_x = rect.left() + 18.0 + depth as f32 * TREE_INDENT;
+            let ink = if selected {
+                color::TEXT_STRONG
+            } else {
+                color::TEXT
+            };
+            widgets::clipped_text(
+                ui.painter(),
+                pos2(text_x, rect.center().y),
+                label,
+                theme::body(),
+                ink,
+                (rect.right() - text_x - 6.0).max(0.0),
+            );
+        }
+        if resp.clicked() || resp.drag_started() {
+            ui.memory_mut(|m| m.surrender_focus(search_id));
+        }
+        resp
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -151,7 +276,9 @@ impl EffectsPanel {
         ui: &mut Ui,
         recipes: &'static [crate::presets::builtins::Recipe],
         prefix: &str,
+        depth: usize,
         query: &str,
+        search_id: egui::Id,
         apply: &mut Option<(PresetSource, crate::presets::Parts)>,
         rows: &mut Rows,
     ) {
@@ -170,33 +297,56 @@ impl EffectsPanel {
             {
                 continue;
             }
-            if self.preset_folder(
+            if self.tree_folder_row(
                 ui,
                 &format!("presets/{path}"),
                 tr(folder),
+                depth,
                 !query.is_empty(),
             ) {
-                ui.indent(&path, |ui| {
-                    if group[0].folder != path {
-                        self.builtin_folders(ui, group, &format!("{path}/"), query, apply, rows);
-                    } else {
-                        for r in group.iter().filter(|r| matches(r.name) || r.folder.split('/').any(matches)) {
-                            let selected = matches!(self.selection, Some(Selection::Builtin(n)) if n == r.name);
-                            let resp = ui
-                                .selectable_label(selected, tr(r.name))
-                                .interact(egui::Sense::drag());
-                            self.reveal_if(selected, &resp);
-                            rows.push((Selection::Builtin(r.name), None));
-                            if resp.clicked() { self.selection = Some(Selection::Builtin(r.name)); }
-                            crate::drag_feedback::source(
-                                &resp,
-                                || crate::drag_feedback::Ghost::of(&resp, 1),
-                                || EffectDrag::Preset(PresetSource::Builtin(r.name.into()), vec![r.build()].into()),
-                            );
-                            if bae_ui::clicks::double_clicked(&resp) { *apply = Some((PresetSource::Builtin(r.name.into()), vec![r.build()].into())); }
+                if group[0].folder != path {
+                    self.builtin_folders(
+                        ui,
+                        group,
+                        &format!("{path}/"),
+                        depth + 1,
+                        query,
+                        search_id,
+                        apply,
+                        rows,
+                    );
+                } else {
+                    for r in group
+                        .iter()
+                        .filter(|r| matches(r.name) || r.folder.split('/').any(matches))
+                    {
+                        let selected =
+                            matches!(self.selection, Some(Selection::Builtin(n)) if n == r.name);
+                        let resp =
+                            self.preset_leaf_row(ui, tr(r.name), depth + 1, selected, search_id);
+                        self.reveal_if(selected, &resp);
+                        rows.push((Selection::Builtin(r.name), None));
+                        if resp.clicked() {
+                            self.selection = Some(Selection::Builtin(r.name));
+                        }
+                        crate::drag_feedback::source(
+                            &resp,
+                            || crate::drag_feedback::Ghost::of(&resp, 1),
+                            || {
+                                EffectDrag::Preset(
+                                    PresetSource::Builtin(r.name.into()),
+                                    vec![r.build()].into(),
+                                )
+                            },
+                        );
+                        if bae_ui::clicks::double_clicked(&resp) {
+                            *apply = Some((
+                                PresetSource::Builtin(r.name.into()),
+                                vec![r.build()].into(),
+                            ));
                         }
                     }
-                });
+                }
             }
         }
     }
@@ -211,7 +361,9 @@ impl EffectsPanel {
         key: &str,
         entries: &[IndexedPreset],
         below: &str,
+        depth: usize,
         query: &str,
+        search_id: egui::Id,
         apply: &mut Option<(PresetSource, crate::presets::Parts)>,
         rows: &mut Rows,
     ) {
@@ -229,18 +381,24 @@ impl EffectsPanel {
             let name = folder(&group[0]);
             let path = format!("{}{name}", &group[0].folder[..start]);
             let id = format!("{key}/{path}");
-            if self.preset_folder(ui, &id, &name, !query.is_empty()) {
-                ui.indent(&id, |ui| {
-                    self.preset_files(ui, key, group, &path, query, apply, rows);
-                });
+            if self.tree_folder_row(ui, &id, &name, depth, !query.is_empty()) {
+                self.preset_files(
+                    ui,
+                    key,
+                    group,
+                    &path,
+                    depth + 1,
+                    query,
+                    search_id,
+                    apply,
+                    rows,
+                );
             }
         }
         for entry in files.iter().filter(|e| preset_matches(e, query)) {
             let selected =
                 matches!(&self.selection, Some(Selection::Preset(p)) if *p == entry.path);
-            let resp = ui
-                .selectable_label(selected, &entry.name)
-                .interact(egui::Sense::drag());
+            let resp = self.preset_leaf_row(ui, &entry.name, depth, selected, search_id);
             self.reveal_if(selected, &resp);
             rows.push((Selection::Preset(entry.path.clone()), None));
             crate::drag_feedback::source(
@@ -471,14 +629,31 @@ impl Panel for EffectsPanel {
             self.options.show_presets = true;
             self.open.insert(PRESETS.to_owned());
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(tr("Search"))
-                    .desired_width(f32::INFINITY),
-            );
-        });
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
+        let search_resp = ui
+            .horizontal(|ui| {
+                ui.add_space(6.0);
+                widgets::search_field(
+                    ui,
+                    &mut self.search,
+                    (ui.available_width() - 12.0).max(40.0),
+                )
+            })
+            .inner;
+        let search_id = search_resp.id;
+        #[cfg(test)]
+        {
+            self.last_search = Some(search_resp.rect);
+        }
+        ui.add_space(4.0);
+        let sep_y = ui.cursor().top();
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            sep_y + 0.5,
+            Stroke::new(1.0, color::SEPARATOR),
+        );
+        ui.add_space(1.0);
         let registries = super::registries(cx.resources);
         let implemented = |m: &str| registries.as_ref().is_some_and(|r| r.def(m).is_some());
         // AE's effects, plus registered effects AE does not have (plugins)
@@ -543,88 +718,178 @@ impl Panel for EffectsPanel {
         if browse {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        scroll
-            .show(ui, |ui| {
-                // * Animation Presets first, as in AE.
-                if self.options.show_presets && self.preset_folder(ui, PRESETS, tr(PRESETS), searching) {
-                    ui.indent(PRESETS, |ui| {
-                        // The presets that come with the After Effects
-                        // installed here, in its folders.
-                        if let Some(ae) = &ae
-                            && ae.entries.iter().any(|e| preset_matches(e, &query))
-                            && self.preset_folder(ui, "presets/ae", &ae.app, searching)
-                        {
-                            ui.indent("presets/ae", |ui| {
-                                self.preset_files(ui, "presets/ae", &ae.entries, "", &query, &mut apply_preset, &mut list);
-                            });
-                        }
-                        self.builtin_folders(ui, crate::presets::builtins::LIBRARY, "", &query, &mut apply_preset, &mut list);
-                        if self.preset_folder(ui, "presets/user", tr("User Presets"), searching) {
-                            ui.indent("presets/user", |ui| {
-                                self.preset_files(ui, "presets/user", &presets, "", &query, &mut apply_preset, &mut list);
-                            });
-                        }
-                    });
+        scroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            // * Animation Presets first, as in AE.
+            if self.options.show_presets
+                && self.tree_folder_row(ui, PRESETS, tr(PRESETS), 0, searching)
+            {
+                // The presets that come with the After Effects
+                // installed here, in its folders.
+                if let Some(ae) = &ae
+                    && ae.entries.iter().any(|e| preset_matches(e, &query))
+                    && self.tree_folder_row(ui, "presets/ae", &ae.app, 1, searching)
+                {
+                    self.preset_files(
+                        ui,
+                        "presets/ae",
+                        &ae.entries,
+                        "",
+                        2,
+                        &query,
+                        search_id,
+                        &mut apply_preset,
+                        &mut list,
+                    );
                 }
-                for (shown, (category, mut effects)) in by_category {
-                    if self.options.grouping != Grouping::Alphabetical {
-                        let mut open = searching || self.open.contains(&category);
-                        ui.horizontal(|ui| {
-                            if widgets::disclosure(ui, &mut open).clicked() && !searching {
-                                if open {
-                                    self.open.insert(category.clone());
-                                } else {
-                                    self.open.remove(&category);
-                                }
-                            }
-                            ui.label(&shown);
-                        });
-                        if !open {
-                            continue;
+                self.builtin_folders(
+                    ui,
+                    crate::presets::builtins::LIBRARY,
+                    "",
+                    1,
+                    &query,
+                    search_id,
+                    &mut apply_preset,
+                    &mut list,
+                );
+                if self.tree_folder_row(ui, "presets/user", tr("User Presets"), 1, searching) {
+                    self.preset_files(
+                        ui,
+                        "presets/user",
+                        &presets,
+                        "",
+                        2,
+                        &query,
+                        search_id,
+                        &mut apply_preset,
+                        &mut list,
+                    );
+                }
+            }
+            let grouped = self.options.grouping != Grouping::Alphabetical;
+            for (shown, (category, mut effects)) in by_category {
+                if grouped && !self.tree_folder_row(ui, &category, &shown, 0, searching) {
+                    continue;
+                }
+                effects.cold_sort_by(|a, b| a.name.cmp(&b.name));
+                for e in effects {
+                    let can = implemented(&e.match_name);
+                    let selected = can
+                        && matches!(&self.selection, Some(Selection::Effect(m)) if *m == e.match_name);
+                    let avail = ui.available_width().max(1.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(avail, ROW_H), Sense::hover());
+                    let id = ui.id().with(("effect_row", &e.match_name));
+                    let info_center = pos2(rect.right() - 12.0, rect.center().y);
+                    let info_rect = Rect::from_center_size(info_center, vec2(16.0, ROW_H));
+                    let body_rect = Rect::from_min_max(
+                        rect.min,
+                        pos2((info_rect.left() - 2.0).max(rect.left()), rect.bottom()),
+                    );
+                    let body_resp = if can {
+                        ui.interact(body_rect, id, Sense::click_and_drag())
+                            .labeled_toggle(egui::WidgetType::SelectableLabel, &e.name, selected)
+                    } else {
+                        ui.interact(body_rect, id, Sense::hover())
+                            .labeled(egui::WidgetType::Label, &e.name)
+                            .on_hover_text(tr("Not available in BAE yet"))
+                    };
+                    let info_resp = ui
+                        .interact(info_rect, id.with("info"), Sense::hover())
+                        .labeled(egui::WidgetType::Button, tr("Effect Info"))
+                        .on_hover_text(effect_info_tooltip(&e, can));
+                    if ui.is_rect_visible(rect) {
+                        let row_bg = if selected {
+                            ui.painter().rect_filled(rect, 0.0, color::ROW_SELECTED);
+                            color::ROW_SELECTED
+                        } else if can && body_resp.hovered() {
+                            ui.painter().rect_filled(rect, 0.0, color::HOVER);
+                            color::HOVER
+                        } else {
+                            color::PANEL
+                        };
+                        paint_row_rule(ui, rect);
+                        let cy = rect.center().y;
+                        let badge_left = rect.left() + if grouped { 36.0 } else { 8.0 };
+                        let badge_fill = if can {
+                            color::ICON
+                        } else {
+                            color::TEXT_DISABLED
+                        };
+                        let depth_tag = if e.capabilities & 4 != 0 {
+                            Some("32")
+                        } else if e.capabilities & 2 != 0 {
+                            Some("16")
+                        } else {
+                            None
+                        };
+                        if let Some(tag) = depth_tag {
+                            paint_depth_badge(ui, badge_left, cy, tag, badge_fill, row_bg);
                         }
+                        let has_gpu = e.capabilities & 8 != 0;
+                        if has_gpu {
+                            let gpu_rect = Rect::from_center_size(
+                                pos2(badge_left + 21.0, cy),
+                                Vec2::splat(12.0),
+                            );
+                            icons::paint(ui.painter(), gpu_rect, Icon::GpuAccelerated, badge_fill);
+                        }
+                        let text_x = if has_gpu {
+                            badge_left + 30.0
+                        } else {
+                            badge_left + 19.0
+                        };
+                        let text_ink = if !can {
+                            color::TEXT_DISABLED
+                        } else if selected {
+                            color::TEXT_STRONG
+                        } else {
+                            color::TEXT
+                        };
+                        widgets::clipped_text(
+                            ui.painter(),
+                            pos2(text_x, cy),
+                            &e.name,
+                            theme::body(),
+                            text_ink,
+                            (info_rect.left() - text_x - 4.0).max(0.0),
+                        );
+                        let info_ink = if info_resp.hovered() {
+                            color::TEXT_STRONG
+                        } else if can {
+                            color::ICON
+                        } else {
+                            color::TEXT_DISABLED
+                        };
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(info_center, Vec2::splat(12.0)),
+                            Icon::Info,
+                            info_ink,
+                        );
                     }
-                    effects.cold_sort_by(|a, b| a.name.cmp(&b.name));
-                    for e in effects {
-                        let can = implemented(&e.match_name);
-                        ui.horizontal(|ui| {
-                            if self.options.grouping != Grouping::Alphabetical {
-                                ui.add_space(28.0);
-                            }
-                            let text = egui::RichText::new(&e.name).color(if can {
-                                color::TEXT
-                            } else {
-                                color::TEXT_DISABLED
-                            });
-                            if !can {
-                                ui.add(egui::Label::new(text).sense(Sense::hover()))
-                                    .on_hover_text(tr("Not available in BAE yet"));
-                                return;
-                            }
-                            let selected = matches!(&self.selection, Some(Selection::Effect(m)) if *m == e.match_name);
-                            let resp = ui.add(
-                                egui::Button::selectable(selected, text)
-                                    .frame_when_inactive(false)
-                                    .sense(Sense::click_and_drag()),
-                            );
-                            self.reveal_if(selected, &resp);
-                            let folder = (self.options.grouping != Grouping::Alphabetical)
-                                .then(|| category.clone());
-                            list.push((Selection::Effect(e.match_name.clone()), folder));
-                            if resp.clicked() {
-                                self.selection = Some(Selection::Effect(e.match_name.clone()));
-                            }
-                            crate::drag_feedback::source(
-                                &resp,
-                                || crate::drag_feedback::Ghost::of(&resp, 1),
-                                || EffectDrag::Effect(e.match_name.clone()),
-                            );
-                            if bae_ui::clicks::double_clicked(&resp) {
-                                apply = Some(e.match_name.clone());
-                            }
-                        });
+                    if !can {
+                        continue;
+                    }
+                    self.reveal_if(selected, &body_resp);
+                    let folder = grouped.then(|| category.clone());
+                    list.push((Selection::Effect(e.match_name.clone()), folder));
+                    if body_resp.clicked() || body_resp.drag_started() {
+                        ui.memory_mut(|m| m.surrender_focus(search_id));
+                    }
+                    if body_resp.clicked() {
+                        self.selection = Some(Selection::Effect(e.match_name.clone()));
+                    }
+                    crate::drag_feedback::source(
+                        &body_resp,
+                        || crate::drag_feedback::Ghost::of(&body_resp, 1),
+                        || EffectDrag::Effect(e.match_name.clone()),
+                    );
+                    if bae_ui::clicks::double_clicked(&body_resp) {
+                        apply = Some(e.match_name.clone());
                     }
                 }
-            });
+            }
+        });
         self.rows = list;
         // Double-click: onto the active composition's selected layers (one
         // undo step); without one, nothing happens (AE).

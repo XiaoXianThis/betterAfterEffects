@@ -783,20 +783,23 @@ impl TimelinePanel {
         );
         self.comp_markers_ui(ui, cx, session, info, axis, strip);
         // Paint the header timecode after ruler interaction so it stays in sync
-        // with the playhead on the same frame.
+        // with the playhead on the same frame. Use a painter clipped to `head`
+        // (not the ruler painter `p`, whose clip rect starts at `axis.left`).
+        let head_p = ui.painter().with_clip_rect(head);
         let (primary, alternate) = format_time(now);
         if self.time_edit.is_none() {
-            p.text(
-                pos2(tc.left(), head.top() + if show_both { 7.5 } else { 15.0 }),
+            let tc_font = theme::bold(ui.ctx(), 15.0).unwrap_or_else(|| theme::font(15.0));
+            head_p.text(
+                pos2(tc.left(), head.top() + if show_both { 9.5 } else { 15.0 }),
                 Align2::LEFT_CENTER,
                 &primary,
-                theme::font(15.0),
+                tc_font,
                 color::ACCENT,
             );
         }
         if show_both {
-            p.text(
-                pos2(tc.left() - 2.0, head.top() + 22.0),
+            head_p.text(
+                pos2(tc.left(), head.top() + 23.0),
                 Align2::LEFT_CENTER,
                 format!("{alternate} ({:.2} fps)", info.frame_rate.as_f64()),
                 theme::small(),

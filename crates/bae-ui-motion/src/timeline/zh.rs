@@ -362,6 +362,10 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("Top Layers", "最耗时图层排行"),
     ("Share of frame", "占整帧比例"),
     (
+        "Not rendered on this frame (hidden, audio-only, out of range, or < 0.01 ms eval).",
+        "当前帧未参与画面渲染（如隐藏、纯音频、超出时间范围，或表达式耗时低于 0.01 毫秒）。",
+    ),
+    (
         "Detailed stage breakdown unavailable for this frame.",
         "该帧暂无详细阶段耗时数据。",
     ),
@@ -397,6 +401,16 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("Previous Keyframe", "上一关键帧"),
     ("Next Keyframe", "下一关键帧"),
     ("Edit Expression", "编辑表达式"),
+    ("Expression Editor", "表达式编辑器"),
+    ("Apply", "应用"),
+    ("Edit", "编辑"),
+    ("Modified", "已修改"),
+    ("{n} lines", "{n} 行"),
+    ("Cmd+Enter Apply & Close · Esc Cancel", "⌘↵ 确定 · Esc 取消"),
+    (
+        "Ctrl+Enter Apply & Close · Esc Cancel",
+        "Ctrl+Enter 确定 · Esc 取消",
+    ),
     ("Reveal in Effect Controls", "在效果控件中显示"),
     ("Auto-Zoom Graph Height", "自动缩放高度以适合视图"),
     (

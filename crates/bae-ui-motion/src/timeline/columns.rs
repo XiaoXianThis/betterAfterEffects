@@ -50,7 +50,7 @@ impl Column {
             Self::Modes => ("Modes", modes::MODES_W, modes::MODES_W),
             Self::Parent => ("Parent & Link", 117.0, 84.0),
             Self::Keys => ("Keys", 55.0, 45.0),
-            Self::RenderTime => ("Render Time", 88.0, 55.0),
+            Self::RenderTime => ("Render Time", 124.0, 55.0),
             Self::In => ("In", 84.0, 38.0),
             Self::Out => ("Out", 84.0, 38.0),
             Self::Duration => ("Duration", 84.0, 38.0),

@@ -1988,7 +1988,7 @@ fn popup_well(
         );
         bae_ui::icons::paint(
             p,
-            Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(14.0, 14.0)),
+            Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(12.0, 12.0)),
             bae_ui::icons::Icon::ChevronDown,
             ink,
         );
