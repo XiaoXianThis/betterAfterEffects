@@ -1152,7 +1152,7 @@ impl AnimEvaluator {
             (duration * f64::from(RATE)).floor()
         }
         .max(1.0) as usize;
-        let samples = if comp {
+        let envelope = if comp {
             // Mixed as it is heard: its layers' own places, levels and switches count.
             let layer = layer.clone();
             let frames = crate::eval::EvaluatorFrames {
@@ -1168,38 +1168,76 @@ impl AnimEvaluator {
                 hear(&sound.read(first as f64 / rate, count as usize, RATE)?);
                 Ok(())
             })
+            .map(|samples| {
+                if spectrum {
+                    self.spectrum_plans
+                        .spectrum(&samples, points, n(6, 20.0), n(7, 2000.0))
+                } else {
+                    visual_audio::waveform(&samples, points)
+                }
+            })
         } else if let Some(preview) = &mut self.preview_audio {
             let at = bae_model::asset::sound_time(&asset, timing.layer_time(ec.time));
             match preview.source(&asset, at, &mut self.spectrum_plans) {
-                Ok(Some(source)) => visual_audio::AudioWindows::read_source(
-                    source, sound, timing, start, count, channel,
-                )
-                .map_err(|e| e.to_string()),
+                Ok(Some(source)) => {
+                    if spectrum {
+                        visual_audio::AudioWindows::read_spectrum_source(
+                            source,
+                            sound,
+                            timing,
+                            start,
+                            count,
+                            channel,
+                            &mut self.spectrum_plans,
+                            points,
+                            n(6, 20.0),
+                            n(7, 2000.0),
+                        )
+                        .map_err(|e| e.to_string())
+                    } else {
+                        visual_audio::AudioWindows::read_waveform_source(
+                            source, sound, timing, start, count, channel, points,
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                }
                 Ok(None) => return,
                 Err(e) => Err(e),
             }
         } else {
             match self.assets.file(&asset) {
-                Ok(Some(file)) => self
-                    .audio_windows
-                    .read(&file, sound, timing, start, count, channel)
-                    .map_err(|e| e.to_string()),
+                Ok(Some(file)) => {
+                    if spectrum {
+                        self.audio_windows
+                            .read_spectrum(
+                                &file,
+                                sound,
+                                timing,
+                                start,
+                                count,
+                                channel,
+                                &mut self.spectrum_plans,
+                                points,
+                                n(6, 20.0),
+                                n(7, 2000.0),
+                            )
+                            .map_err(|e| e.to_string())
+                    } else {
+                        self.audio_windows
+                            .read_waveform(&file, sound, timing, start, count, channel, points)
+                            .map_err(|e| e.to_string())
+                    }
+                }
                 Ok(None) => return,
                 Err(e) => Err(e),
             }
         };
-        let pcm = match samples {
-            Ok(pcm) => pcm,
+        let envelope = match envelope {
+            Ok(envelope) => envelope,
             Err(e) => {
                 self.warn(format!("{}: {e}", asset.path()));
                 return;
             }
-        };
-        let envelope = if spectrum {
-            self.spectrum_plans
-                .spectrum(&pcm, points, n(6, 20.0), n(7, 2000.0))
-        } else {
-            visual_audio::waveform(&pcm, points)
         };
         fx.params.push((
             crate::effect::AUDIO_VISUAL_VALUES,
