@@ -51,6 +51,7 @@ struct EvalKey {
     revision: u64,
     time: Time,
     overrides: Vec<AttrOverride>,
+    lookers: u64,
 }
 
 struct Request {
@@ -149,9 +150,18 @@ impl AsyncEval {
             .as_ref()
             .filter(|cur| cur.key.comp == *comp)
             .is_some_and(|cur| {
-                sorted
-                    .iter()
-                    .any(|p| cur.comp.layer(p).is_some_and(|l| l.skipped))
+                sorted.iter().any(|p| {
+                    cur.comp.layer(p).is_some_and(|l| {
+                        l.skipped
+                            || matches!(
+                                &l.source,
+                                bae_anim::LayerSource::Comp {
+                                    nested: Some(nested),
+                                    ..
+                                } if nested.unseen
+                            )
+                    })
+                })
             });
         state.selected_layers.insert(comp.clone(), sorted);
         if needs_reeval {
@@ -216,6 +226,7 @@ impl AsyncEval {
             revision: stage.revision(),
             time,
             overrides,
+            lookers: bae_render::effect::lookers_found(),
         };
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = &state.current
@@ -288,6 +299,7 @@ impl AsyncEval {
     ) -> Option<Value> {
         let comp = query::owning_comp(stage, path)?;
         let revision = stage.revision();
+        let lookers = bae_render::effect::lookers_found();
         let attr_key = (path.clone(), attr.to_owned());
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -296,6 +308,7 @@ impl AsyncEval {
             && cur.key.comp == comp
             && cur.key.revision == revision
             && cur.key.time == time
+            && cur.key.lookers == lookers
         {
             if let Some(v) = value_from_comp(&cur.comp, path, attr) {
                 state.last_attrs.insert(attr_key, v.clone());
@@ -326,16 +339,22 @@ impl AsyncEval {
             revision,
             time,
             overrides: Vec::new(),
+            lookers,
         };
         let same_pending = state.pending.as_ref().is_some_and(|r| {
-            r.key.comp == comp && r.key.revision == revision && r.key.time == time
+            r.key.comp == comp
+                && r.key.revision == revision
+                && r.key.time == time
+                && r.key.lookers == lookers
         });
-        let same_in_flight = state
-            .in_flight
-            .as_ref()
-            .is_some_and(|k| k.comp == comp && k.revision == revision && k.time == time);
+        let same_in_flight = state.in_flight.as_ref().is_some_and(|k| {
+            k.comp == comp && k.revision == revision && k.time == time && k.lookers == lookers
+        });
         let same_current = state.current.as_ref().is_some_and(|c| {
-            c.key.comp == comp && c.key.revision == revision && c.key.time == time
+            c.key.comp == comp
+                && c.key.revision == revision
+                && c.key.time == time
+                && c.key.lookers == lookers
         });
 
         let wait_budget = inline_wait_budget(&mut state, repaint);
@@ -365,6 +384,7 @@ impl AsyncEval {
                     && cur.key.comp == comp
                     && cur.key.revision == revision
                     && cur.key.time == time
+                    && cur.key.lookers == lookers
                 {
                     if let Some(v) = value_from_comp(&cur.comp, path, attr) {
                         state.last_attrs.insert(attr_key, v.clone());
@@ -403,6 +423,7 @@ impl AsyncEval {
             && cur.key.comp == comp
             && cur.key.revision == revision
             && cur.key.time == time
+            && cur.key.lookers == lookers
         {
             if let Some(v) = value_from_comp(&cur.comp, path, attr) {
                 state.last_attrs.insert(attr_key, v.clone());
@@ -501,6 +522,7 @@ fn should_throttle_scrub(state: &State, comp: &PrimPath, repaint: Option<&egui::
 
 fn worker_loop(inner: Arc<Inner>) {
     let mut evaluator = Evaluator::new();
+    evaluator.set_only_seen(Some(bae_render::effect::only_seen(true)));
     evaluator.set_measure_layer_times(true);
     let mut stage_state: Option<(PreviewSnapshot, Stage)> = None;
 
@@ -568,6 +590,20 @@ fn worker_loop(inner: Arc<Inner>) {
         let started = Instant::now();
         evaluator.set_overrides(req.key.overrides.clone());
         evaluator.set_image_samples(req.samples.clone());
+        // Mirror the viewer's synchronous path (`viewer::framed_inside`): keep
+        // selected collapsed pre-comps evaluated inside so bounds/snapping work.
+        let seen_too: Vec<PrimPath> = req
+            .keep
+            .iter()
+            .filter(|layer| {
+                stage
+                    .prim(layer)
+                    .and_then(|l| l.value("collapse_transformation")?.as_bool())
+                    == Some(true)
+            })
+            .cloned()
+            .collect();
+        evaluator.set_seen_too(seen_too);
         evaluator.set_eval_mask(bae_anim::EvalMask::RenderNeeded {
             ignore_solo: false,
             keep: req.keep.clone(),
@@ -933,5 +969,119 @@ mod tests {
         }
         let c = selected_out.expect("selected hidden layer should be evaluated");
         assert!((c.layer(&layer).unwrap().transform.rotation.z - 55.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hidden_collapsed_precomp_evaluated_when_selected() {
+        let mut stage = Stage::new();
+        let mut reg = CommandRegistry::with_builtins();
+        bae_motion::register_commands(&mut reg);
+        let author = AuthorId::new("user:test").unwrap();
+
+        let inner = PrimPath::new(
+            reg.execute(&mut stage, &author, "comp.create", json!({"name": "Inner"}))
+                .unwrap()
+                .output["path"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let _inner_layer = reg
+            .execute(
+                &mut stage,
+                &author,
+                "layer.create",
+                json!({"comp": inner, "kind": "solid", "name": "InnerSolid"}),
+            )
+            .unwrap();
+        let outer = PrimPath::new(
+            reg.execute(&mut stage, &author, "comp.create", json!({"name": "Outer"}))
+                .unwrap()
+                .output["path"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let precomp = PrimPath::new(
+            reg.execute(
+                &mut stage,
+                &author,
+                "layer.create",
+                json!({"comp": outer, "kind": "pre_comp", "source": inner, "name": "Pre"}),
+            )
+            .unwrap()
+            .output["path"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        stage
+            .transact(&author, "hide collapsed precomp", |tx| {
+                tx.apply(bae_model::Op::SetAttr {
+                    path: precomp.clone(),
+                    attr: "enabled".into(),
+                    spec: Some(bae_model::AttrSpec::with_value(Value::Bool(false))),
+                })?;
+                tx.apply(bae_model::Op::SetAttr {
+                    path: precomp.clone(),
+                    attr: "collapse_transformation".into(),
+                    spec: Some(bae_model::AttrSpec::with_value(Value::Bool(true))),
+                })
+            })
+            .unwrap();
+
+        let async_eval = AsyncEval::default();
+        let t = FrameRate::from_fps(30.0).frame_to_time(5);
+
+        let mut hidden_out = None;
+        for _ in 0..40 {
+            if let Some(c) = async_eval.evaluate_comp(&stage, &outer, t, Vec::new(), None, None)
+                && c.time == t
+            {
+                hidden_out = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            hidden_out
+                .expect("hidden comp")
+                .layer(&precomp)
+                .unwrap()
+                .skipped
+        );
+
+        // Selecting a hidden collapsed pre-comp must evaluate both the layer and
+        // its nested composition so viewer bounds/snapping match the sync path.
+        async_eval.set_selected_layers(&outer, std::slice::from_ref(&precomp));
+        let mut selected_out = None;
+        for _ in 0..40 {
+            if let Some(c) = async_eval.evaluate_comp(&stage, &outer, t, Vec::new(), None, None)
+                && c.time == t
+                && !c.layer(&precomp).unwrap().skipped
+            {
+                selected_out = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let layer = selected_out
+            .expect("selected collapsed precomp should be evaluated")
+            .layer(&precomp)
+            .unwrap()
+            .clone();
+        match &layer.source {
+            bae_anim::LayerSource::Comp {
+                nested: Some(nested),
+                ..
+            } => {
+                assert!(
+                    !nested.unseen,
+                    "selected collapsed pre-comp must not be left unseen"
+                );
+                assert_eq!(nested.layers.len(), 1);
+            }
+            other => panic!("expected evaluated nested comp, got {other:?}"),
+        }
     }
 }

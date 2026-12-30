@@ -466,6 +466,30 @@ fn what_is_not_on_screen_makes_room() {
     shrink(4, 4, 0);
 }
 
+/// When a kept (off-screen) view fills the entire RAM budget so `ram.capacity()`
+/// is temporarily zero for the newly active view, switching views must still
+/// capture frames into RAM and evict the kept view instead of falling back to
+/// direct GPU delivery without caching.
+#[test]
+fn full_kept_view_is_evicted_when_switching_views() {
+    let Some(mut v) = Viewer::new() else {
+        return;
+    };
+    let (a, _) = v.comp("A", [1., 0., 0., 1.]);
+    let (b, _) = v.comp("B", [0., 1., 0., 1.]);
+    let budget = FRAMES as u64 * BYTES;
+    v.worker.set_ram_budget(budget);
+    v.fill((&a, 1));
+    assert_eq!(v.worker.ram_bytes(), budget);
+
+    // Switching to B parks all of A in `kept`, leaving zero free RAM until
+    // B's cache writes evict A.
+    v.fill((&b, 1));
+    assert_eq!(v.worker.ram_bytes(), budget);
+    assert!(v.worker.kept_views().is_empty());
+    assert!(v.worker.ram_bytes_of_all() <= budget);
+}
+
 /// While the render queue shows its own picture the preview rests: it keeps
 /// what it has, here and at another resolution, and goes with a smaller budget.
 #[test]

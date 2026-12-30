@@ -3361,7 +3361,7 @@ fn render_worker(
                     !scrubbing
                         && state.epoch == epoch
                         && !state.shutdown
-                        && slot.bytes <= state.cache.ram.capacity()
+                        && slot.bytes <= state.cache.room()
                 };
                 let direct_deliver = !capture && store.is_none() && same.is_none();
                 {
@@ -3465,10 +3465,6 @@ fn render_worker(
                 if direct_deliver {
                     continue;
                 }
-                let capture = {
-                    let state = shared.state.lock().unwrap();
-                    state.epoch == epoch && !state.shutdown && slot.bytes <= state.cache.room()
-                };
                 let (copy, ram) = match same {
                     Some((_, ram)) => (Copy::Same, ram),
                     None => {
