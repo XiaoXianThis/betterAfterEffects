@@ -69,5 +69,5 @@ fn draw(@builtin(global_invocation_id) gid:vec3<u32>){
     ink*=best;
     alpha=best;
   }
-  textureStore(result,local,fx_stored(vec4<f32>(ink,alpha)+base*(1.0-alpha),u.store));
+  textureStore(result,vec2<i32>(gid.xy),fx_stored(vec4<f32>(ink,alpha)+base*(1.0-alpha),u.store));
 }

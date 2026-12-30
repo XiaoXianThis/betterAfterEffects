@@ -461,6 +461,7 @@ fn ts_from_frames(
 /// what neither reads.
 pub struct FileAudio {
     backend: Reader,
+    visual_cache: Option<Box<crate::visual_audio::ResampleCache>>,
 }
 
 enum Reader {
@@ -475,7 +476,10 @@ impl FileAudio {
         let native = match NativeAudio::open(path) {
             Ok(reader) if !reader.may_be_half() && !reader.searched => {
                 let backend = Reader::Native(Box::new(reader));
-                return Ok(Self { backend });
+                return Ok(Self {
+                    backend,
+                    visual_cache: None,
+                });
             }
             Err(error @ MediaError::Io { .. }) => return Err(error),
             native => native,
@@ -503,7 +507,10 @@ impl FileAudio {
                 }
             }
         };
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            visual_cache: None,
+        })
     }
     pub(crate) fn read_window(&mut self, start: u64, count: u64) -> Result<&[f32], MediaError> {
         match &mut self.backend {
@@ -511,6 +518,12 @@ impl FileAudio {
             Reader::System(reader) => reader.read_window(start, count),
             Reader::Component(reader) => reader.read_window(start, count),
         }
+    }
+    pub(crate) fn take_visual_cache(&mut self) -> Box<crate::visual_audio::ResampleCache> {
+        self.visual_cache.take().unwrap_or_default()
+    }
+    pub(crate) fn put_visual_cache(&mut self, cache: Box<crate::visual_audio::ResampleCache>) {
+        self.visual_cache = Some(cache);
     }
 }
 impl std::fmt::Debug for FileAudio {
@@ -550,6 +563,8 @@ struct NativeAudio {
     time_base: Option<symphonia::core::units::TimeBase>,
     /// Decoded samples (interleaved) starting at sample frame `start`.
     window: Vec<f32>,
+    /// Reusable packet scratch buffer for encoder-delay trimming.
+    scratch: Vec<f32>,
     start: u64,
     /// No packets left.
     at_end: bool,
@@ -626,6 +641,7 @@ impl NativeAudio {
             track_id,
             time_base,
             window: Vec::new(),
+            scratch: Vec::new(),
             start: 0,
             at_end: false,
             priming: trim.priming,
@@ -728,23 +744,30 @@ impl NativeAudio {
             // (The decoder leaves out what the packet has before the sound.)
             let from = packet.pts.get() + packet.trim_start.get() as i64;
             let pts = self.placed(frames_from_ts(from, self.time_base, self.info.sample_rate));
+            let window_end = self.window_end();
+            let channels = self.channels();
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // A corrupt packet: skip it, like players do.
                 Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
                 Err(e) => return Err(MediaError::decode(&self.path, e)),
             };
-            let mut samples = vec![0.0_f32; decoded.samples_interleaved()];
-            decoded.copy_to_slice_interleaved(&mut samples);
+            let n = decoded.samples_interleaved();
             // Frames before the first are encoder delay.
             let first = self.delay as i64;
-            if self.window.is_empty() || self.window_end() == self.delay {
+            if self.window.is_empty() || window_end == self.delay {
                 if pts < first {
-                    let skip = ((first - pts) as usize * self.channels()).min(samples.len());
-                    samples.drain(..skip);
-                    if samples.is_empty() {
+                    self.scratch.resize(n, 0.0);
+                    decoded.copy_to_slice_interleaved(&mut self.scratch);
+                    let skip = ((first - pts) as usize * channels).min(n);
+                    if skip >= n {
                         continue;
                     }
+                    if self.window.is_empty() {
+                        self.start = pts.max(first) as u64;
+                    }
+                    self.window.extend_from_slice(&self.scratch[skip..]);
+                    return Ok(());
                 }
                 // The packet's time stamp positions the window (after a seek
                 // the first packet may start before the requested frame).
@@ -752,7 +775,9 @@ impl NativeAudio {
                     self.start = pts.max(first) as u64;
                 }
             }
-            self.window.extend_from_slice(&samples);
+            let old_len = self.window.len();
+            self.window.resize(old_len + n, 0.0);
+            decoded.copy_to_slice_interleaved(&mut self.window[old_len..]);
             return Ok(());
         }
     }

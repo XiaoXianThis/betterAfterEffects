@@ -54,5 +54,9 @@ tempfile.workspace = true
 name = "effects"
 harness = false
 
+[[bench]]
+name = "waveform"
+harness = false
+
 [lints]
 workspace = true
