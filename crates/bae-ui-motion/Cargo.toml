@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Upstream Plug-in Market links in Effects & Presets (off in personal builds).
+upstream-market = []
+
 [lints]
 workspace = true
 

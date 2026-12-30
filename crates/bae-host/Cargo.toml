@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Upstream performance level presets (off in personal builds).
+upstream-performance-level = ["bae-prefs/upstream-performance-level"]
+
 [dependencies]
 anyhow.workspace = true
 bae-aex.workspace = true

@@ -57,9 +57,12 @@ const PLAY_SIZES: [(&str, u64); 3] = [("full", 0), ("hd", 1920 * 1080), ("half_h
 
 /// The performance level of `prefs`, or the user's own numbers.
 pub fn chosen_level(prefs: &Preferences) -> Chosen {
-    let key = prefs.str(keys::PERFORMANCE_LEVEL);
-    if key != "custom" {
-        return Level::from_key(key).map_or(Chosen::Auto, Chosen::Level);
+    #[cfg(feature = "upstream-performance-level")]
+    {
+        let key = prefs.str(keys::PERFORMANCE_LEVEL);
+        if key != "custom" {
+            return Level::from_key(key).map_or(Chosen::Auto, Chosen::Level);
+        }
     }
     let number = |key| usize::try_from(prefs.int(key)).unwrap_or(1);
     let size = prefs.str(keys::PLAY_SIZE);
@@ -99,6 +102,7 @@ mod tests {
 
     /// Every level goes to Preferences and comes back as the same numbers, once one of them
     /// is changed there.
+    #[cfg(feature = "upstream-performance-level")]
     #[test]
     fn a_level_becomes_custom_with_its_own_numbers() {
         let mut prefs = Preferences::default();
@@ -127,6 +131,7 @@ mod tests {
     }
 
     /// Settings of 0.2.6, which had two of these and no level.
+    #[cfg(feature = "upstream-performance-level")]
     #[test]
     fn who_changed_the_memory_settings_before_keeps_them() {
         let old = |data: serde_json::Value| {
@@ -147,6 +152,30 @@ mod tests {
             old(serde_json::json!({ cache: 128 })),
             Chosen::Custom(_)
         ));
+    }
+
+    /// Without performance level presets, BAE uses unthrottled full defaults (or explicit user
+    /// numbers) and never auto-throttles even when a legacy config specifies a low tier.
+    #[cfg(not(feature = "upstream-performance-level"))]
+    #[test]
+    fn without_performance_levels_uses_unthrottled_defaults() {
+        let data = serde_json::json!({
+            keys::PERFORMANCE_LEVEL: "low",
+            keys::LEVEL_ASKED: true,
+        });
+        let (prefs, fixed) = Preferences::from_json(data.as_object().unwrap());
+        assert!(fixed.is_empty());
+        assert_eq!(
+            chosen_level(&prefs),
+            Chosen::Custom(Custom {
+                percent: 80,
+                drawn_least: 512 << 20,
+                decoders: 6,
+                frames: 3,
+                plug_in_processes: 8,
+                play_pixels: 0,
+            })
+        );
     }
 
     /// What BAE draws for plug-ins can be given back to them: each has its setting, which

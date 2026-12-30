@@ -11,6 +11,8 @@ publish.workspace = true
 [features]
 # Timing probe for the opt-in offscreen workbench benchmark.
 profile-panels = []
+# Upstream Preferences > Memory & CPU > Performance Level dropdown.
+upstream-performance-level = ["bae-prefs/upstream-performance-level"]
 
 [dependencies]
 bae-actions.workspace = true

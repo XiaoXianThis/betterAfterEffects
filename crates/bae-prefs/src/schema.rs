@@ -381,6 +381,7 @@ pub static HIDDEN: &[Pref] = &[
         true,
     ),
     // BAE: the first start with performance levels asks for one, once.
+    #[cfg(feature = "upstream-performance-level")]
     b(
         crate::keys::LEVEL_ASKED,
         "The Performance Level Was Asked For",

@@ -4,30 +4,29 @@ use serde_json::json;
 #[test]
 fn pages_in_ae_order() {
     let titles: Vec<_> = PAGES.iter().map(|p| p.title).collect();
-    assert_eq!(
-        titles,
-        [
-            "Startup & Repair",
-            "Project",
-            "Composition",
-            "Previews",
-            "Appearance",
-            "Grids & Guides",
-            "Labels",
-            "Type",
-            "Import",
-            "Export",
-            "Audio",
-            "Disk",
-            "Memory & CPU",
-            "Video",
-            "3D",
-            "Scripting & Expressions",
-            "Plug-in & Script Folders",
-            "Updates",
-            "About",
-        ]
-    );
+    let expected: &[&str] = &[
+        "Startup & Repair",
+        "Project",
+        "Composition",
+        "Previews",
+        "Appearance",
+        "Grids & Guides",
+        "Labels",
+        "Type",
+        "Import",
+        "Export",
+        "Audio",
+        "Disk",
+        "Memory & CPU",
+        "Video",
+        "3D",
+        "Scripting & Expressions",
+        "Plug-in & Script Folders",
+        #[cfg(feature = "upstream-updater")]
+        "Updates",
+        "About",
+    ];
+    assert_eq!(titles, expected);
 }
 
 #[test]
@@ -48,7 +47,10 @@ fn keys_unique_and_defaults_valid() {
     // graphics card BAE draws with, the performance level, whether it was asked for, and four
     // more of what a level decides (the size while playing, frames at once, a plug-in's
     // processes, a movie's decoders).
-    assert_eq!(schema::all().len(), 239);
+    let expected = 233
+        + usize::from(cfg!(feature = "upstream-updater")) * 4
+        + usize::from(cfg!(feature = "upstream-performance-level")) * 2;
+    assert_eq!(schema::all().len(), expected);
     for p in schema::all() {
         assert!(seen.insert(p.key), "duplicate key {}", p.key);
         let v = defaults.get(p.key).unwrap();
@@ -376,4 +378,42 @@ fn custom_skins_are_kept_with_the_file_and_a_reset() {
     assert!(p.remove_custom_skin("custom-1"));
     assert!(!p.remove_custom_skin("custom-1"));
     assert_eq!(p.custom_skins().count(), 0);
+}
+
+#[cfg(all(
+    not(feature = "upstream-updater"),
+    not(feature = "upstream-performance-level")
+))]
+#[test]
+fn hidden_upstream_pages_and_legacy_json_compat() {
+    assert!(PAGES.iter().all(|p| p.id != "updates"));
+    assert!(schema::find(keys::PERFORMANCE_LEVEL).is_none());
+    assert!(schema::find(keys::LEVEL_ASKED).is_none());
+    assert!(schema::find("updates.check_automatically").is_none());
+    // Graphics card selector and GPU memory monitor stay on Memory & CPU.
+    let mem = PAGES.iter().find(|p| p.id == "memory_cpu").unwrap();
+    let mut has_card = false;
+    schema::visit(mem.items, &mut |p| {
+        if p.key == keys::GRAPHICS_CARD {
+            has_card = true;
+        }
+    });
+    assert!(has_card, "graphics card setting must remain available");
+
+    // Legacy preferences.json containing gated keys loads cleanly and preserves them.
+    let data = json!({
+        "updates.check_automatically": true,
+        "updates.download_in_background": true,
+        "updates.plug_ins_automatically": false,
+        "memory_cpu.performance_level": "low",
+        "memory_cpu.performance_level_asked": true,
+        "memory_cpu.max_gpu_memory_percent": 75,
+    });
+    let (prefs, fixed) = Preferences::from_json(data.as_object().unwrap());
+    assert!(fixed.is_empty(), "unexpected fixed keys: {fixed:?}");
+    assert_eq!(prefs.int(keys::MAX_GPU_MEMORY_PERCENT), 75);
+    let roundtrip = prefs.to_json();
+    assert_eq!(roundtrip["updates.check_automatically"], json!(true));
+    assert_eq!(roundtrip["memory_cpu.performance_level"], json!("low"));
+    assert_eq!(roundtrip["memory_cpu.performance_level_asked"], json!(true));
 }

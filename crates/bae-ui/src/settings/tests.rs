@@ -59,6 +59,7 @@ fn folds(items: &'static [Item]) -> Vec<(&'static str, &'static [Item])> {
 
 /// A performance level fills in the details; a detail changed by hand makes it Custom, with
 /// the other details as they were; another level sets them all again.
+#[cfg(feature = "upstream-performance-level")]
 #[test]
 fn a_level_sets_the_details_and_a_detail_makes_it_custom() {
     let details = |level: &str| {

@@ -2207,9 +2207,14 @@ fn a_search_says_where_scripts_are_and_goes_on_in_the_market() {
         asked
     };
     assert_eq!(click("Run")[0].id, "script.org.example.stagger.go");
-    let market = click("Find More in the Plug-in Market...");
-    assert_eq!(market[0].params["id"], bae_ui::PLUGIN_MARKET);
-    assert_eq!(market[0].params["search"], "错开");
+    #[cfg(feature = "upstream-market")]
+    {
+        let market = click("Find More in the Plug-in Market...");
+        assert_eq!(market[0].params["id"], bae_ui::PLUGIN_MARKET);
+        assert_eq!(market[0].params["search"], "错开");
+    }
+    #[cfg(not(feature = "upstream-market"))]
+    assert!(!has(&texts, "Find More in the Plug-in Market..."));
 }
 
 /// There can be thousands of presets: the panel lays out the ones in sight, and those further

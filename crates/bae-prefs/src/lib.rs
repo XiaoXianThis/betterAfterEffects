@@ -151,6 +151,7 @@ impl Preferences {
             }
         }
         prefs.apply_transparency_preset();
+        #[cfg(feature = "upstream-performance-level")]
         prefs.keep_old_memory_settings(data);
         (prefs, fixed)
     }
@@ -212,6 +213,7 @@ impl Preferences {
                 self.values
                     .insert(keys::TRANSPARENCY_PRESET, Value::from("custom"));
             }
+            #[cfg(feature = "upstream-performance-level")]
             detail if keys::LEVEL_DETAILS.contains(&detail) => {
                 self.values
                     .insert(keys::PERFORMANCE_LEVEL, Value::from("custom"));
@@ -252,6 +254,7 @@ impl Preferences {
     }
 
     /// Before there were levels (0.2.6) only these two could be set: whoever did keeps them.
+    #[cfg(feature = "upstream-performance-level")]
     fn keep_old_memory_settings(&mut self, data: &Map<String, Value>) {
         let old = [keys::MAX_GPU_MEMORY_PERCENT, keys::PREVIEW_CACHE_MIB];
         let changed = |key: &str| {

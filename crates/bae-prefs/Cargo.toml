@@ -12,6 +12,10 @@ publish.workspace = true
 # Read and write the preferences file with bae-platform's SettingsFile. Domain crates
 # that only read preferences leave it off (no platform dependency).
 file = ["dep:bae-platform", "dep:serde", "dep:tracing"]
+# Upstream Preferences > Updates page (off in personal builds).
+upstream-updater = []
+# Upstream Preferences > Memory & CPU > Performance Level dropdown (off in personal builds).
+upstream-performance-level = []
 
 [dependencies]
 bae-platform = { workspace = true, optional = true }

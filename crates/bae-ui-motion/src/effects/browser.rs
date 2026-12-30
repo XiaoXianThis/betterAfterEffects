@@ -550,9 +550,11 @@ impl Row {
 const EDGE: f32 = 6.0;
 
 /// The way to more effects and presets than there are here.
+#[cfg(feature = "upstream-market")]
 const MARKET: &str = "Find More in the Plug-in Market...";
 
 /// The market, with what was looked for here.
+#[cfg(feature = "upstream-market")]
 fn open_market(cx: &mut PanelContext<'_>, search: &str) {
     let bae_ui::Invocation { id, mut params } = bae_ui::Invocation::plugin_market();
     if !search.trim().is_empty() {
@@ -684,6 +686,7 @@ impl Panel for EffectsPanel {
             super::manager::open(cx);
             ui.close();
         }
+        #[cfg(feature = "upstream-market")]
         if ui.button(tr(MARKET)).clicked() {
             open_market(cx, &self.search);
             ui.close();
@@ -788,6 +791,7 @@ impl Panel for EffectsPanel {
         let searching = !query.is_empty();
         let mut apply: Option<String> = None;
         let mut apply_preset = None;
+        #[cfg(feature = "upstream-market")]
         let mut market = false;
         let tools = cx.resources.get::<PluggedTools>();
         let tools = tools.filter(|_| searching).map(|tools| (tools.0)());
@@ -1008,6 +1012,7 @@ impl Panel for EffectsPanel {
                 });
             }
             // Not here: perhaps there.
+            #[cfg(feature = "upstream-market")]
             if searching {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1017,6 +1022,7 @@ impl Panel for EffectsPanel {
             }
         });
         self.rows = list;
+        #[cfg(feature = "upstream-market")]
         if market {
             open_market(cx, &self.search);
         }
