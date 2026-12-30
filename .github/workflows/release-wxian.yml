@@ -238,7 +238,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
         run: |
-          cargo xtask dist
+          cargo xtask dist --builtin-plugins-only
           target_dir="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
           # Mixed path (D:/a/...) works in bash, PowerShell and Node.js actions on Windows.
           if command -v cygpath >/dev/null 2>&1; then target_dir="$(cygpath -m "$target_dir")"; fi

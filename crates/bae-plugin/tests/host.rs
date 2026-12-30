@@ -312,3 +312,123 @@ fn runtime_load_unload_does_not_leak_gpu_resources() {
     assert_eq!(live_objects(&gpu).unwrap(), baseline);
     assert!(regs.definitions.iter().next().is_none() && regs.library.is_empty());
 }
+
+/// All 19 official plugins (10 effects, 3 preset packs, 5 scripts with `project = "write"`,
+/// 1 project template) load cleanly under `Scope::BuiltIn` even when `images/cover.jpg` is
+/// stripped by `--builtin-plugins-only` packaging without `bae-market`.
+#[test]
+fn builtin_scope_loads_all_19_official_plugins_without_cover() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use bae_app::AppBuilder;
+    use bae_plugin::scripts::{ScriptBindings, ScriptEntry, TemplateEntry};
+    use bae_plugin::{PluginModule, PluginRuntime};
+
+    #[derive(Debug, Default)]
+    struct RecordedBindings {
+        scripts: Mutex<BTreeMap<String, Vec<ScriptEntry>>>,
+        templates: Mutex<BTreeMap<String, Vec<TemplateEntry>>>,
+    }
+    impl ScriptBindings for RecordedBindings {
+        fn update(&self, id: &str, entries: &[ScriptEntry], templates: &[TemplateEntry]) {
+            self.scripts
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), entries.to_vec());
+            self.templates
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), templates.to_vec());
+        }
+    }
+
+    fn copy_without_cover(src: &Path, dst: &Path, root: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap();
+            if rel == Path::new("images/cover.jpg") {
+                continue;
+            }
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                copy_without_cover(&path, &target, root);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let built_in = tmp.path().join("built-in");
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/market");
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(&source_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.join("bae-plugin.toml").is_file() {
+            let dest = built_in.join(path.file_name().unwrap());
+            copy_without_cover(&path, &dest, &path);
+            assert!(!dest.join("images/cover.jpg").exists());
+            copied += 1;
+        }
+    }
+    assert_eq!(copied, 19);
+
+    let bindings = Arc::new(RecordedBindings::default());
+    let mut builder = AppBuilder::new();
+    builder.insert_resource::<Arc<dyn ScriptBindings>>(bindings.clone());
+    builder.add_module(PluginModule);
+    let app = builder.build();
+    let runtime = app.resource::<PluginRuntime>().unwrap();
+    let loaded = runtime.load_dirs(&[PluginDir::new(&built_in, Scope::BuiltIn)]);
+    assert!(
+        runtime.problems().is_empty(),
+        "unexpected built-in plugin load problems: {:?}",
+        runtime.problems()
+    );
+    assert_eq!(loaded.len(), 19, "loaded plugins: {loaded:?}");
+
+    // Verify effects, presets, scripts (including `project:write`), and template registrations.
+    let effects_count =
+        runtime.with_host(|h| h.plugins().filter(|p| !p.effects.is_empty()).count());
+    assert_eq!(effects_count, 10);
+    assert!(!runtime.presets().is_empty());
+
+    let scripts = runtime.scripts();
+    for expected_cmd in [
+        "plugin.org.bae.controller.make",
+        "plugin.org.bae.loop-keys.cycle",
+        "plugin.org.bae.quick-fade.both",
+        "plugin.org.bae.snap-to-pixels.pixels",
+        "plugin.org.bae.stagger.down",
+    ] {
+        assert!(
+            scripts.iter().any(|s| s.info.id == expected_cmd),
+            "missing built-in script command {expected_cmd} in {:?}",
+            scripts.iter().map(|s| &s.info.id).collect::<Vec<_>>()
+        );
+    }
+    // Verify `org.bae.controller` preserves `project = "write"` permission under Scope::BuiltIn.
+    runtime.with_host(|h| {
+        let controller = h.get("org.bae.controller").unwrap();
+        assert_eq!(controller.scope, Scope::BuiltIn);
+        assert_eq!(
+            controller.package.manifest.permissions.project,
+            Some(bae_script::ProjectAccess::Write)
+        );
+    });
+
+    // Verify template (`org.bae.lower-thirds`) is registered for File > New > From Template.
+    let templates = runtime.templates();
+    assert_eq!(templates.len(), 1, "templates: {templates:?}");
+    assert_eq!(templates[0].plugin, "org.bae.lower-thirds");
+    assert_eq!(templates[0].name, "Lower Thirds");
+    assert!(templates[0].path.is_file());
+    let recorded_templates = bindings.templates.lock().unwrap();
+    assert_eq!(
+        recorded_templates.get("org.bae.lower-thirds").map(Vec::len),
+        Some(1)
+    );
+}

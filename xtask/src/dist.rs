@@ -27,12 +27,14 @@ use crate::util::{
 };
 
 const USAGE: &str = "\
-Usage: cargo xtask dist [--target <triple>] [--no-build] [--for-trying-updates]
+Usage: cargo xtask dist [--target <triple>] [--no-build] [--for-trying-updates] [--builtin-plugins-only]
 
 Builds `bae` in release mode and packages it into <target-dir>/dist/:
   macOS    BAE.app (ad-hoc signed, not notarized) and BAE-<version>-<arch>-macos.dmg
   Windows  BAE-<version>-<arch>-windows.zip (bae.exe, LICENSE, README.md)
 Both include ThirdPartyNotices/ (licenses of bundled third-party assets).
+--builtin-plugins-only unpacks all bundled plugins into market/built-in/<id>/ (skipping
+images/cover.jpg) without catalog.signed, market/pictures/ or market/packages/.
 One that was built with BAE_UPDATE_KEY or BAE_UPDATE_RELEASES takes its updates from elsewhere
 and is packaged with --for-trying-updates alone.
 ";
@@ -81,11 +83,24 @@ fn copy_third_party_notices(ws: &Workspace, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How bundled plugins in `market/` are packaged into the distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarketLayout {
+    /// Upstream default: copy `catalog.signed`, unpack content effects/presets into
+    /// `market/built-in/<id>/`, and ship scripts/templates as `.baeplugin` archives in
+    /// `market/packages/` for the Plug-in Market UI.
+    Full,
+    /// Personal build without Plug-in Market: omit `catalog.signed`, `market/pictures/` and
+    /// `market/packages/`, and unpack all official plugins (effects, presets, scripts, templates)
+    /// directly into `market/built-in/<id>/` while skipping `images/cover.jpg`.
+    BuiltinPluginsOnly,
+}
+
 /// The market as it was published last with our plug-ins of it, so that it shows and installs them
 /// where nobody answers (`bae_market::Market::known`). Without `market/catalog.signed` there is none.
 /// Our effects and presets are there without being installed: unpacked, in `built-in/<id>`
 /// (`bae_plugin::built_in`). What runs scripts is for the user to install, and a template is a file.
-fn copy_market(ws: &Workspace, dest: &Path) -> Result<()> {
+fn copy_market(ws: &Workspace, dest: &Path, layout: MarketLayout) -> Result<()> {
     let from = ws.workspace_root.join("market");
     let Ok(text) = fs::read_to_string(from.join("catalog.signed")) else {
         println!("note: no market/catalog.signed: without a connection there will be no plug-ins");
@@ -93,8 +108,10 @@ fn copy_market(ws: &Workspace, dest: &Path) -> Result<()> {
     };
     let (_, catalog) = crate::market::read(&text).context("market/catalog.signed")?;
     let to = dest.join("market");
-    fs::create_dir_all(to.join("packages"))?;
-    write_file(&to.join("catalog.signed"), text.as_bytes())?;
+    if layout == MarketLayout::Full {
+        fs::create_dir_all(to.join("packages"))?;
+        write_file(&to.join("catalog.signed"), text.as_bytes())?;
+    }
     for plugin in catalog["plugins"].as_array().into_iter().flatten() {
         // (The newest one. Those of others are with their authors.)
         let package = &plugin["versions"][0]["package"];
@@ -106,11 +123,22 @@ fn copy_market(ws: &Workspace, dest: &Path) -> Result<()> {
                 let value = plugin[key].as_str().or(plugin["versions"][0][key].as_str());
                 value.is_some_and(|value| one_of.contains(&value))
             };
-            if is("kind", &["effect", "preset"]) && is("level", &["content"]) {
-                let id = plugin["id"].as_str().context("a plug-in without an id")?;
-                unpack(&from.join(url), &to.join("built-in").join(id)).context(id.to_owned())?;
-            } else {
-                copy_file(&from.join(url), &to.join(url))?;
+            match layout {
+                MarketLayout::BuiltinPluginsOnly => {
+                    let id = plugin["id"].as_str().context("a plug-in without an id")?;
+                    unpack(&from.join(url), &to.join("built-in").join(id), true)
+                        .context(id.to_owned())?;
+                }
+                MarketLayout::Full
+                    if is("kind", &["effect", "preset"]) && is("level", &["content"]) =>
+                {
+                    let id = plugin["id"].as_str().context("a plug-in without an id")?;
+                    unpack(&from.join(url), &to.join("built-in").join(id), false)
+                        .context(id.to_owned())?;
+                }
+                MarketLayout::Full => {
+                    copy_file(&from.join(url), &to.join(url))?;
+                }
             }
         }
     }
@@ -118,7 +146,7 @@ fn copy_market(ws: &Workspace, dest: &Path) -> Result<()> {
 }
 
 /// Writes what is in the zip `from` into the folder `to`.
-fn unpack(from: &Path, to: &Path) -> Result<()> {
+fn unpack(from: &Path, to: &Path, skip_cover: bool) -> Result<()> {
     let mut archive = zip::ZipArchive::new(File::open(from)?)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -128,6 +156,9 @@ fn unpack(from: &Path, to: &Path) -> Result<()> {
         let name = entry
             .enclosed_name()
             .context("a file outside of its folder")?;
+        if skip_cover && name == Path::new("images/cover.jpg") {
+            continue;
+        }
         let mut content = Vec::new();
         entry.read_to_end(&mut content)?;
         let to = to.join(name);
@@ -166,6 +197,7 @@ fn takes_other_releases(binary: &[u8]) -> bool {
 pub fn run(args: Vec<String>) -> Result<()> {
     let mut build = BuildArgs::default();
     let mut trying = false;
+    let mut market_layout = MarketLayout::Full;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if build.accept(&arg, &mut it)? {
@@ -173,6 +205,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
         }
         if arg == "--for-trying-updates" {
             trying = true;
+            continue;
+        }
+        if arg == "--builtin-plugins-only" {
+            market_layout = MarketLayout::BuiltinPluginsOnly;
             continue;
         }
         if arg == "-h" || arg == "--help" {
@@ -226,7 +262,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let name = format!("{BUNDLE_NAME}-{version}-{}-macos", target.arch());
         let stage = dist.join(&name);
         recreate_dir(&stage)?;
-        let app = assemble_macos_bundle(&ws, binaries, &version, build_time(), &stage)?;
+        let app =
+            assemble_macos_bundle(&ws, binaries, &version, build_time(), &stage, market_layout)?;
         sign_bundle_ad_hoc(&app)?;
         // The disk image holds BAE.app and a link to /Applications to drag it
         // onto, as Mac installers do, in a window that says so.
@@ -277,6 +314,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             &dist,
             dos_datetime(build_time()),
             shaders.as_ref().map(|dir| dir.path()),
+            market_layout,
         )?
     };
 
@@ -345,6 +383,7 @@ fn assemble_macos_bundle(
     version: &str,
     built: u64,
     stage: &Path,
+    market_layout: MarketLayout,
 ) -> Result<PathBuf> {
     let app = stage.join(format!("{BUNDLE_NAME}.app"));
     let contents = app.join("Contents");
@@ -368,11 +407,12 @@ fn assemble_macos_bundle(
         &resources.join("LICENSE"),
     )?;
     copy_third_party_notices(ws, &resources)?;
-    copy_market(ws, &resources)?;
+    copy_market(ws, &resources, market_layout)?;
     Ok(app)
 }
 
 /// Builds `dist/BAE-<version>-<arch>-windows/` and zips its contents (at the archive root).
+#[allow(clippy::too_many_arguments)]
 fn package_windows(
     ws: &Workspace,
     binaries: Binaries<'_>,
@@ -381,6 +421,7 @@ fn package_windows(
     dist: &Path,
     stamp: DateTime,
     shaders: Option<&Path>,
+    market_layout: MarketLayout,
 ) -> Result<(PathBuf, PathBuf)> {
     let name = format!("{BUNDLE_NAME}-{version}-{}-windows", target.arch());
     let stage = dist.join(&name);
@@ -394,7 +435,7 @@ fn package_windows(
         copy_file(&ws.workspace_root.join(doc), &stage.join(doc))?;
     }
     copy_third_party_notices(ws, &stage)?;
-    copy_market(ws, &stage)?;
+    copy_market(ws, &stage, market_layout)?;
     fs::create_dir_all(stage.join("Scripts/ScriptUI Panels"))?;
     for (folder, name, note) in USER_FOLDERS {
         fs::create_dir_all(stage.join(folder))?;
@@ -1109,8 +1150,15 @@ mod tests {
             app: &binary,
             runner: &runner,
         };
-        let app =
-            assemble_macos_bundle(&test_workspace(&tmp), binaries, "0.1.0", BUILT, &tmp).unwrap();
+        let app = assemble_macos_bundle(
+            &test_workspace(&tmp),
+            binaries,
+            "0.1.0",
+            BUILT,
+            &tmp,
+            MarketLayout::Full,
+        )
+        .unwrap();
         assert_eq!(file_name(&app), "BAE.app");
         let contents = app.join("Contents");
         assert_eq!(fs::read(contents.join("MacOS/bae")).unwrap(), b"binary");
@@ -1139,7 +1187,7 @@ mod tests {
             workspace_root: tmp.clone(),
             ..test_workspace(&tmp)
         };
-        copy_market(&ws, &to).unwrap();
+        copy_market(&ws, &to, MarketLayout::Full).unwrap();
         assert!(!to.exists(), "nothing was signed yet");
 
         fs::create_dir_all(from.join("packages")).unwrap();
@@ -1153,7 +1201,7 @@ mod tests {
         ]});
         let text = format!("BAE-MARKET 3\ned25519 0\n{catalog}\n");
         fs::write(from.join("catalog.signed"), &text).unwrap();
-        copy_market(&ws, &to).unwrap();
+        copy_market(&ws, &to, MarketLayout::Full).unwrap();
         let there = |name: &str| fs::read(to.join("market").join(name)).unwrap();
         assert_eq!(there("catalog.signed"), text.as_bytes());
         assert_eq!(there("packages/ours-1.0.0.baeplugin"), b"ours");
@@ -1178,7 +1226,7 @@ mod tests {
             let text = format!("BAE-MARKET 4\ned25519 0\n{catalog}\n");
             fs::write(from.join("catalog.signed"), &text).unwrap();
             let to = tmp.join(level);
-            copy_market(&ws, &to).unwrap();
+            copy_market(&ws, &to, MarketLayout::Full).unwrap();
             let shader = to.join("market/built-in/org.bae.dots/shaders/dots.wgsl");
             assert_eq!(shader.is_file(), unpacked);
             let package = to.join("market/packages/dots.baeplugin");
@@ -1188,7 +1236,52 @@ mod tests {
 
         // Another package than the one that was signed does not go out.
         fs::write(from.join("packages/ours-1.0.0.baeplugin"), b"mine").unwrap();
-        assert!(copy_market(&ws, &to).is_err());
+        assert!(copy_market(&ws, &to, MarketLayout::Full).is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn builtin_plugins_only_unpacks_all_19_without_market_files() {
+        let tmp = scratch_dir("builtin-plugins-only");
+        let to = tmp.join("out");
+        let ws = test_workspace(&tmp);
+        copy_market(&ws, &to, MarketLayout::BuiltinPluginsOnly).unwrap();
+
+        let market = to.join("market");
+        assert!(!market.join("catalog.signed").exists());
+        assert!(!market.join("packages").exists());
+        assert!(!market.join("pictures").exists());
+
+        let built_in = market.join("built-in");
+        let dirs: Vec<_> = fs::read_dir(&built_in)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(dirs.len(), 19, "expected all 19 official plugins");
+        for dir in &dirs {
+            assert!(
+                dir.join("bae-plugin.toml").is_file(),
+                "missing manifest in {}",
+                dir.display()
+            );
+            assert!(
+                !dir.join("images/cover.jpg").exists(),
+                "cover.jpg should be skipped in {}",
+                dir.display()
+            );
+        }
+        // Spot-check a script tool and the project template are unpacked directly.
+        assert!(
+            built_in
+                .join("org.bae.controller/scripts/main.js")
+                .is_file()
+        );
+        assert!(
+            built_in
+                .join("org.bae.lower-thirds/templates/lower-thirds.bae")
+                .is_file()
+        );
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1221,6 +1314,7 @@ mod tests {
             &tmp,
             DateTime::default(),
             Some(&shaders),
+            MarketLayout::Full,
         )
         .unwrap();
         assert_eq!(file_name(&stage), "BAE-0.1.0-x86_64-windows");

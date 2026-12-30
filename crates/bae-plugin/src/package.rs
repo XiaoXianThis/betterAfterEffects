@@ -153,19 +153,22 @@ impl Package {
     /// Loads and checks a package. On failure every diagnostic found is returned
     /// (manifest problems first, then shader problems).
     pub fn load(source: &dyn PackageSource) -> Result<Package, Vec<Diagnostic>> {
-        Self::load_with(source, true)
+        Self::load_with(source, true, true)
     }
 
     /// [`Self::load`] of a package that is part of BAE, in the program or beside it: a release does not compile its
     /// shaders only to see whether they can be. That took most of the time every start
     /// spent before the window; debug builds, and with them the tests, still do it.
+    /// Market showcase images (`[market].cover` / `screenshots`) are optional for built-in
+    /// packages unpacked without the Plug-in Market.
     pub fn load_builtin(source: &dyn PackageSource) -> Result<Package, Vec<Diagnostic>> {
-        Self::load_with(source, cfg!(debug_assertions))
+        Self::load_with(source, cfg!(debug_assertions), false)
     }
 
     fn load_with(
         source: &dyn PackageSource,
         check_shaders: bool,
+        require_market_media: bool,
     ) -> Result<Package, Vec<Diagnostic>> {
         let text = source.read_text(MANIFEST_FILE).map_err(|e| {
             vec![Diagnostic::error(
@@ -180,8 +183,25 @@ impl Package {
             .iter()
             .flat_map(|n| n.libraries.values().map(String::as_str))
             .collect();
+        let market_media: Vec<&str> = if require_market_media {
+            Vec::new()
+        } else {
+            manifest
+                .market
+                .iter()
+                .flat_map(|m| {
+                    m.cover
+                        .as_deref()
+                        .into_iter()
+                        .chain(m.screenshots.iter().map(String::as_str))
+                })
+                .collect()
+        };
         for path in manifest.referenced_files() {
-            if crate::id::check_package_path(path).is_err() || source.exists(path) {
+            if crate::id::check_package_path(path).is_err()
+                || source.exists(path)
+                || market_media.contains(&path)
+            {
                 continue;
             }
             if libraries.contains(&path) {
