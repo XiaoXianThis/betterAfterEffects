@@ -10,7 +10,10 @@ publish.workspace = true
 
 [features]
 # Upstream performance level presets (off in personal builds).
-upstream-performance-level = ["bae-prefs/upstream-performance-level"]
+upstream-performance-level = [
+    "bae-gpu/upstream-performance-level",
+    "bae-prefs/upstream-performance-level",
+]
 
 [dependencies]
 anyhow.workspace = true

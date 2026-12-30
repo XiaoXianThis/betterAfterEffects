@@ -154,17 +154,27 @@ mod tests {
         ));
     }
 
-    /// Without performance level presets, BAE uses unthrottled full defaults (or explicit user
-    /// numbers) and never auto-throttles even when a legacy config specifies a low tier.
+    /// Without performance level presets, an upstream Low-tier preferences.json (containing
+    /// both the tier name and all derived low-tier detail values) migrates once to unthrottled
+    /// full defaults while preserving the selected graphics card, and subsequent manual edits
+    /// survive save/reload without being reset.
     #[cfg(not(feature = "upstream-performance-level"))]
     #[test]
     fn without_performance_levels_uses_unthrottled_defaults() {
         let data = serde_json::json!({
             keys::PERFORMANCE_LEVEL: "low",
             keys::LEVEL_ASKED: true,
+            keys::GRAPHICS_CARD: "Discrete GPU",
+            keys::MAX_GPU_MEMORY_PERCENT: 80,
+            keys::PREVIEW_CACHE_MIB: 128,
+            keys::PLAY_SIZE: "half_hd",
+            keys::FRAMES_AT_ONCE: 3,
+            keys::PLUG_IN_PROCESSES: 2,
+            keys::MOVIE_DECODERS: 2,
         });
-        let (prefs, fixed) = Preferences::from_json(data.as_object().unwrap());
+        let (mut prefs, fixed) = Preferences::from_json(data.as_object().unwrap());
         assert!(fixed.is_empty());
+        assert_eq!(prefs.str(keys::GRAPHICS_CARD), "Discrete GPU");
         assert_eq!(
             chosen_level(&prefs),
             Chosen::Custom(Custom {
@@ -174,6 +184,24 @@ mod tests {
                 frames: 3,
                 plug_in_processes: 8,
                 play_pixels: 0,
+            })
+        );
+        // After migration, manual edits persist across save/reload.
+        assert!(prefs.set(keys::PREVIEW_CACHE_MIB, 256));
+        assert!(prefs.set(keys::PLAY_SIZE, "hd"));
+        assert!(prefs.set(keys::PLUG_IN_PROCESSES, 4));
+        let (reloaded, fixed2) = Preferences::from_json(&prefs.to_json());
+        assert!(fixed2.is_empty());
+        assert_eq!(reloaded.str(keys::GRAPHICS_CARD), "Discrete GPU");
+        assert_eq!(
+            chosen_level(&reloaded),
+            Chosen::Custom(Custom {
+                percent: 80,
+                drawn_least: 256 << 20,
+                decoders: 6,
+                frames: 3,
+                plug_in_processes: 4,
+                play_pixels: 1920 * 1080,
             })
         );
     }

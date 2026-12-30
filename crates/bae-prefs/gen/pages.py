@@ -139,6 +139,7 @@ BAE_PAGES = [
         'Item::P(b("updates.install_automatically", "Install them when BAE quits, without asking", false)'
         '.when(When::On("updates.check_automatically")).indent()), '
         'Item::Row(&[Item::Button("updates.check_now", "Check Now"), Item::Info("", "<UpdateStatus>")])]), '
+        '#[cfg(feature = "upstream-market")] '
         'Item::Group("Plug-ins", &['
         'Item::P(b("updates.plug_ins_automatically", "Update plug-ins that carry no code by themselves, once a day", false)'
         '.when(When::On("updates.check_automatically"))), '

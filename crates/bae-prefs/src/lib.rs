@@ -153,6 +153,8 @@ impl Preferences {
         prefs.apply_transparency_preset();
         #[cfg(feature = "upstream-performance-level")]
         prefs.keep_old_memory_settings(data);
+        #[cfg(not(feature = "upstream-performance-level"))]
+        prefs.migrate_legacy_performance_level();
         (prefs, fixed)
     }
 
@@ -264,6 +266,30 @@ impl Preferences {
         if !data.contains_key(keys::PERFORMANCE_LEVEL) && old.into_iter().any(changed) {
             self.values
                 .insert(keys::PERFORMANCE_LEVEL, Value::from("custom"));
+        }
+    }
+
+    /// Upstream saved both `memory_cpu.performance_level` and its derived `LEVEL_DETAILS`
+    /// numbers when a non-custom tier (e.g. `low`, `medium`, `auto`) was chosen. In personal
+    /// builds without performance levels, reset those tier-derived details once to unthrottled
+    /// defaults while preserving `memory_cpu.graphics_card` and genuine `"custom"` edits.
+    /// Removing the legacy tier marker ensures future manual edits survive save/reload.
+    #[cfg(not(feature = "upstream-performance-level"))]
+    fn migrate_legacy_performance_level(&mut self) {
+        let Some(level) = self
+            .extra
+            .get(keys::PERFORMANCE_LEVEL)
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        if level != "custom" {
+            for key in keys::LEVEL_DETAILS {
+                if let Some(p) = schema::find(key) {
+                    self.values.insert(p.key, p.default_value());
+                }
+            }
+            self.extra.remove(keys::PERFORMANCE_LEVEL);
         }
     }
 

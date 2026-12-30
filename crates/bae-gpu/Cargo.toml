@@ -12,6 +12,8 @@ publish.workspace = true
 default = []
 # Compile the Vulkan backend too (Linux/Android, or as a Windows fallback).
 vulkan = ["wgpu/vulkan", "wgpu-hal/vulkan"]
+# Upstream performance level presets and BAE_LEVEL override (off in personal builds).
+upstream-performance-level = []
 
 [dependencies]
 bae-app.workspace = true

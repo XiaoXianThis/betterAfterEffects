@@ -48,7 +48,11 @@ fn keys_unique_and_defaults_valid() {
     // more of what a level decides (the size while playing, frames at once, a plug-in's
     // processes, a movie's decoders).
     let expected = 233
-        + usize::from(cfg!(feature = "upstream-updater")) * 4
+        + usize::from(cfg!(feature = "upstream-updater")) * 3
+        + usize::from(cfg!(all(
+            feature = "upstream-updater",
+            feature = "upstream-market"
+        )))
         + usize::from(cfg!(feature = "upstream-performance-level")) * 2;
     assert_eq!(schema::all().len(), expected);
     for p in schema::all() {
@@ -380,6 +384,14 @@ fn custom_skins_are_kept_with_the_file_and_a_reset() {
     assert_eq!(p.custom_skins().count(), 0);
 }
 
+#[cfg(all(feature = "upstream-updater", not(feature = "upstream-market")))]
+#[test]
+fn updates_page_omits_plugin_market_group_without_market_feature() {
+    assert!(PAGES.iter().any(|p| p.id == "updates"));
+    assert!(schema::find("updates.check_automatically").is_some());
+    assert!(schema::find("updates.plug_ins_automatically").is_none());
+}
+
 #[cfg(all(
     not(feature = "upstream-updater"),
     not(feature = "upstream-performance-level")
@@ -400,20 +412,68 @@ fn hidden_upstream_pages_and_legacy_json_compat() {
     });
     assert!(has_card, "graphics card setting must remain available");
 
-    // Legacy preferences.json containing gated keys loads cleanly and preserves them.
-    let data = json!({
+    // 1. Upstream Low-tier preferences.json (contains tier name + all 6 derived low-tier
+    //    details + chosen graphics card + updates.*): resets derived details once to
+    //    unthrottled defaults, preserves graphics_card and updates.*, and strips the legacy
+    //    tier marker so subsequent manual edits persist across save/reload.
+    let low_data = json!({
         "updates.check_automatically": true,
         "updates.download_in_background": true,
         "updates.plug_ins_automatically": false,
         "memory_cpu.performance_level": "low",
         "memory_cpu.performance_level_asked": true,
-        "memory_cpu.max_gpu_memory_percent": 75,
+        "memory_cpu.graphics_card": "NVIDIA GeForce RTX 4090",
+        "memory_cpu.max_gpu_memory_percent": 80,
+        "memory_cpu.preview_cache_mib": 128,
+        "memory_cpu.play_size": "half_hd",
+        "memory_cpu.frames_at_once": 3,
+        "memory_cpu.plug_in_processes": 2,
+        "memory_cpu.movie_decoders": 2,
     });
-    let (prefs, fixed) = Preferences::from_json(data.as_object().unwrap());
+    let (mut prefs, fixed) = Preferences::from_json(low_data.as_object().unwrap());
     assert!(fixed.is_empty(), "unexpected fixed keys: {fixed:?}");
-    assert_eq!(prefs.int(keys::MAX_GPU_MEMORY_PERCENT), 75);
-    let roundtrip = prefs.to_json();
-    assert_eq!(roundtrip["updates.check_automatically"], json!(true));
-    assert_eq!(roundtrip["memory_cpu.performance_level"], json!("low"));
-    assert_eq!(roundtrip["memory_cpu.performance_level_asked"], json!(true));
+    assert_eq!(prefs.str(keys::GRAPHICS_CARD), "NVIDIA GeForce RTX 4090");
+    assert_eq!(prefs.int(keys::MAX_GPU_MEMORY_PERCENT), 80);
+    assert_eq!(prefs.int(keys::PREVIEW_CACHE_MIB), 512);
+    assert_eq!(prefs.str(keys::PLAY_SIZE), "full");
+    assert_eq!(prefs.int(keys::FRAMES_AT_ONCE), 3);
+    assert_eq!(prefs.int(keys::PLUG_IN_PROCESSES), 8);
+    assert_eq!(prefs.int(keys::MOVIE_DECODERS), 6);
+
+    let saved = prefs.to_json();
+    assert_eq!(saved["updates.check_automatically"], json!(true));
+    assert_eq!(saved["memory_cpu.performance_level_asked"], json!(true));
+    assert!(!saved.contains_key(keys::PERFORMANCE_LEVEL));
+
+    // User manually adjusts details after migration -> save -> reload keeps the new edits.
+    assert!(prefs.set(keys::PREVIEW_CACHE_MIB, 256));
+    assert!(prefs.set(keys::PLAY_SIZE, "hd"));
+    assert!(prefs.set(keys::MOVIE_DECODERS, 4));
+    let (reloaded, fixed2) = Preferences::from_json(&prefs.to_json());
+    assert!(fixed2.is_empty(), "unexpected fixed keys: {fixed2:?}");
+    assert_eq!(reloaded.int(keys::PREVIEW_CACHE_MIB), 256);
+    assert_eq!(reloaded.str(keys::PLAY_SIZE), "hd");
+    assert_eq!(reloaded.int(keys::MOVIE_DECODERS), 4);
+    assert_eq!(reloaded.str(keys::GRAPHICS_CARD), "NVIDIA GeForce RTX 4090");
+
+    // 2. Genuine upstream "custom" edits are NOT reset on migration.
+    let custom_data = json!({
+        "memory_cpu.performance_level": "custom",
+        "memory_cpu.graphics_card": "Apple M4 Max",
+        "memory_cpu.max_gpu_memory_percent": 65,
+        "memory_cpu.preview_cache_mib": 1024,
+        "memory_cpu.play_size": "hd",
+        "memory_cpu.frames_at_once": 2,
+        "memory_cpu.plug_in_processes": 4,
+        "memory_cpu.movie_decoders": 3,
+    });
+    let (custom_prefs, fixed3) = Preferences::from_json(custom_data.as_object().unwrap());
+    assert!(fixed3.is_empty(), "unexpected fixed keys: {fixed3:?}");
+    assert_eq!(custom_prefs.str(keys::GRAPHICS_CARD), "Apple M4 Max");
+    assert_eq!(custom_prefs.int(keys::MAX_GPU_MEMORY_PERCENT), 65);
+    assert_eq!(custom_prefs.int(keys::PREVIEW_CACHE_MIB), 1024);
+    assert_eq!(custom_prefs.str(keys::PLAY_SIZE), "hd");
+    assert_eq!(custom_prefs.int(keys::FRAMES_AT_ONCE), 2);
+    assert_eq!(custom_prefs.int(keys::PLUG_IN_PROCESSES), 4);
+    assert_eq!(custom_prefs.int(keys::MOVIE_DECODERS), 3);
 }

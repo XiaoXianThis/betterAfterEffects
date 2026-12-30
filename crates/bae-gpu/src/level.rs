@@ -247,9 +247,16 @@ pub fn choose(chosen: Chosen) {
 }
 
 pub fn chosen() -> Chosen {
-    static SET: std::sync::OnceLock<Option<Level>> = std::sync::OnceLock::new();
-    let set = SET.get_or_init(|| Level::from_key(&std::env::var(LEVEL_ENV).ok()?));
-    set.map_or_else(|| STATE.read().chosen, Chosen::Level)
+    #[cfg(feature = "upstream-performance-level")]
+    {
+        static SET: std::sync::OnceLock<Option<Level>> = std::sync::OnceLock::new();
+        let set = SET.get_or_init(|| Level::from_key(&std::env::var(LEVEL_ENV).ok()?));
+        set.map_or_else(|| STATE.read().chosen, Chosen::Level)
+    }
+    #[cfg(not(feature = "upstream-performance-level"))]
+    {
+        STATE.read().chosen
+    }
 }
 
 /// What BAE draws with, once it does.
@@ -317,26 +324,51 @@ pub fn exports() -> bool {
 }
 
 fn in_effect(chosen: Chosen, exports: bool) -> Limits {
-    match chosen {
-        // (How many at once: the user's own numbers count.)
-        Chosen::Custom(own) if exports => Limits {
-            frames: own.frames.max(1),
-            plug_in_processes: own.plug_in_processes.max(1),
-            ..USUAL
-        },
-        _ if exports => USUAL,
-        Chosen::Auto => limits(None),
-        Chosen::Level(level) => limits(Some(level)),
-        Chosen::Custom(own) => Limits {
-            percent: own.percent,
-            most: u64::MAX,
-            drawn_least: own.drawn_least,
-            decoders: own.decoders.max(1),
-            frames: own.frames.max(1),
-            plug_in_processes: own.plug_in_processes.max(1),
-            play_pixels: own.play_pixels,
-            ..limits(None)
-        },
+    #[cfg(feature = "upstream-performance-level")]
+    {
+        match chosen {
+            // (How many at once: the user's own numbers count.)
+            Chosen::Custom(own) if exports => Limits {
+                frames: own.frames.max(1),
+                plug_in_processes: own.plug_in_processes.max(1),
+                ..USUAL
+            },
+            _ if exports => USUAL,
+            Chosen::Auto => limits(None),
+            Chosen::Level(level) => limits(Some(level)),
+            Chosen::Custom(own) => Limits {
+                percent: own.percent,
+                most: u64::MAX,
+                drawn_least: own.drawn_least,
+                decoders: own.decoders.max(1),
+                frames: own.frames.max(1),
+                plug_in_processes: own.plug_in_processes.max(1),
+                play_pixels: own.play_pixels,
+                ..limits(None)
+            },
+        }
+    }
+    #[cfg(not(feature = "upstream-performance-level"))]
+    {
+        match chosen {
+            Chosen::Custom(own) if exports => Limits {
+                frames: own.frames.max(1),
+                plug_in_processes: own.plug_in_processes.max(1),
+                ..USUAL
+            },
+            _ if exports => USUAL,
+            Chosen::Custom(own) => Limits {
+                percent: own.percent,
+                most: u64::MAX,
+                drawn_least: own.drawn_least,
+                decoders: own.decoders.max(1),
+                frames: own.frames.max(1),
+                plug_in_processes: own.plug_in_processes.max(1),
+                play_pixels: own.play_pixels,
+                ..USUAL
+            },
+            Chosen::Auto | Chosen::Level(_) => USUAL,
+        }
     }
 }
 
@@ -386,8 +418,11 @@ mod tests {
             assert_eq!(in_effect(Chosen::Level(level), true), USUAL);
         }
         assert_eq!(in_effect(Chosen::Auto, true), USUAL);
-        let low = in_effect(Chosen::Level(Level::Low), false);
-        assert!(low.most < USUAL.most && low.plug_in_processes < USUAL.plug_in_processes);
+        #[cfg(feature = "upstream-performance-level")]
+        {
+            let low = in_effect(Chosen::Level(Level::Low), false);
+            assert!(low.most < USUAL.most && low.plug_in_processes < USUAL.plug_in_processes);
+        }
         let own = Chosen::Custom(Custom {
             percent: 30,
             drawn_least: 0,
@@ -493,5 +528,67 @@ mod tests {
         assert_eq!(Level::from_key("auto"), None);
         assert_eq!(Level::Ultra.lower(), Some(Level::VeryHigh));
         assert_eq!(Level::Low.lower(), None);
+    }
+
+    /// Without upstream performance levels, `now()` never inherits low-tier cache shares
+    /// (`drawn_part`/`footage_part`) or caps on software, sub-4GB, integrated, or unified GPUs.
+    #[cfg(not(feature = "upstream-performance-level"))]
+    #[test]
+    fn personal_mode_never_auto_throttles_across_machines_or_exports() {
+        let prev = {
+            let s = STATE.read();
+            (s.chosen, s.machine)
+        };
+        let machines = [
+            with(Kind::Software, 8),
+            card(2048),
+            with(Kind::Integrated, 8),
+            card(8192),
+            with(Kind::Unified, 16),
+        ];
+        let full_custom = Custom {
+            percent: 80,
+            drawn_least: 512 * MIB,
+            decoders: 6,
+            frames: 3,
+            plug_in_processes: 8,
+            play_pixels: 0,
+        };
+        for machine in machines {
+            on(machine);
+            choose(Chosen::Auto);
+            assert_eq!(now(), USUAL, "auto preview on {machine:?}");
+            choose(Chosen::Level(Level::Low));
+            assert_eq!(now(), USUAL, "low preview on {machine:?}");
+            choose(Chosen::Custom(full_custom));
+            let preview = now();
+            assert_eq!(preview, USUAL, "custom preview on {machine:?}");
+            assert_eq!((preview.drawn_part, preview.footage_part), (4, 4));
+            let _guard = exporting();
+            assert_eq!(now(), USUAL, "export on {machine:?}");
+        }
+        // User manual custom settings keep USUAL cache shares even on software / 2 GiB GPUs.
+        on(with(Kind::Software, 8));
+        choose(Chosen::Custom(Custom {
+            percent: 65,
+            drawn_least: 256 * MIB,
+            decoders: 4,
+            frames: 2,
+            plug_in_processes: 4,
+            play_pixels: 1920 * 1080,
+        }));
+        let edited = now();
+        assert_eq!(edited.percent, 65);
+        assert_eq!(edited.most, u64::MAX);
+        assert_eq!(edited.drawn_least, 256 * MIB);
+        assert_eq!((edited.drawn_part, edited.footage_part), (4, 4));
+        assert_eq!(edited.decoders, 4);
+        assert_eq!(edited.frames, 2);
+        assert_eq!(edited.plug_in_processes, 4);
+        assert_eq!(edited.play_pixels, 1920 * 1080);
+
+        let mut s = STATE.write();
+        s.chosen = prev.0;
+        s.machine = prev.1;
     }
 }

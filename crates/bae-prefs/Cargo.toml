@@ -14,6 +14,8 @@ publish.workspace = true
 file = ["dep:bae-platform", "dep:serde", "dep:tracing"]
 # Upstream Preferences > Updates page (off in personal builds).
 upstream-updater = []
+# Upstream Plug-in Market settings inside Preferences > Updates (off in personal builds).
+upstream-market = []
 # Upstream Preferences > Memory & CPU > Performance Level dropdown (off in personal builds).
 upstream-performance-level = []
 
