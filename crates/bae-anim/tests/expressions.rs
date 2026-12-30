@@ -4769,6 +4769,133 @@ fn layers_tell_whether_they_are_still() {
     assert_eq!(paces(&s, Vec::new())["shows"], Pace::Still);
 }
 
+/// `.jsx` expression library footage (`footage("lib.jsx").sourceData`, AE-ANI-466):
+/// dynamic `thisComp`/`thisLayer`/`thisProperty` globals, `thisLayer.time`,
+/// `lay.source instanceof Comp`, and re-entrant cross-layer calls.
+#[test]
+fn jsx_library_footage_sees_dynamic_caller_context() {
+    let lib_src = r#"{
+        module: {
+            show_with_marker() {
+                const m = this._marker();
+                if (!m) return 0;
+                const data = JSON.parse(m.comment);
+                return data.show.includes(thisLayer.name) ? 100 : 0;
+            },
+            grid_with_marker(step = 100) {
+                const m = this._marker();
+                if (!m) return [0, 0, 0];
+                const data = JSON.parse(m.comment);
+                const visible = [];
+                for (let i = 1; i <= thisComp.numLayers; i++) {
+                    const lay = thisComp.layer(i);
+                    if (data.show.includes(lay.name) &&
+                        lay.source instanceof Comp &&
+                        lay.transform.opacity.value > 0 &&
+                        lay.enabled &&
+                        !lay.text) {
+                        visible.push(lay);
+                    }
+                }
+                const idx = visible.findIndex(x => x.index === thisLayer.index);
+                if (idx < 0) return [0, 0, 0];
+                return thisLayer.add([idx * step, 0, 0], [10, 0, 0]);
+            },
+            _marker() {
+                var mk = thisComp.marker.nearestKey(thisLayer.time);
+                if (thisLayer.time < mk.time && mk.index > 1) {
+                    mk = thisComp.marker.key(mk.index - 1);
+                }
+                if (thisLayer.time >= mk.time && thisLayer.time <= mk.time + mk.duration + 0.001) {
+                    return mk;
+                }
+            },
+            add_own(delta) {
+                return thisProperty.value + delta;
+            },
+            has_bare_time() {
+                return typeof time !== "undefined" ? 1 : 0;
+            }
+        }
+    }"#;
+    let s = stage(|b| {
+        b.prim("/assets", PrimType::FOLDER)
+            .prim("/assets/lib_jsx", PrimType::ASSET)
+            .set("/assets/lib_jsx", "name", "lib.jsx")
+            .set("/assets/lib_jsx", "kind", Value::Enum("data".into()))
+            .set("/assets/lib_jsx", bae_model::data::FORMAT, "jsx")
+            .set("/assets/lib_jsx", bae_model::data::SOURCE, lib_src)
+            .comp("/comps/sub", "Sub")
+            .prim(&format!("{MAIN}/markers"), PrimType::FOLDER)
+            .prim(&format!("{MAIN}/markers/m1"), PrimType::MARKER)
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "time",
+                Value::Time(secs(1.0)),
+            )
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "duration",
+                Value::Time(secs(2.0)),
+            )
+            .set(
+                &format!("{MAIN}/markers/m1"),
+                "comment",
+                r#"{"show":["A","B"]}"#,
+            );
+        for name in ["A", "B", "C"] {
+            let l = b.layer(MAIN, name, "pre_comp");
+            b.set(&l, "source", Value::PrimRef(p("/comps/sub")))
+                .set(&l, "in_point", Value::Time(secs(0.0)))
+                .set(&l, "out_point", Value::Time(secs(10.0)))
+                .expr(
+                    &l,
+                    "transform:opacity",
+                    100.0,
+                    r#"footage("lib.jsx").sourceData.module.show_with_marker()"#,
+                )
+                .expr(
+                    &l,
+                    "transform:position",
+                    Value::Vec3([0.0, 0.0, 0.0]),
+                    r#"footage("lib.jsx").sourceData.module.grid_with_marker()"#,
+                );
+        }
+        let rot = b.layer(MAIN, "R", "null");
+        b.expr(
+            &rot,
+            "transform:rotation",
+            15.0,
+            r#"footage("lib.jsx").sourceData.module.add_own(7)"#,
+        );
+        let strict = b.layer(MAIN, "Strict", "null");
+        b.expr(
+            &strict,
+            "transform:rotation",
+            99.0,
+            r#"footage("lib.jsx").sourceData.module.has_bare_time()"#,
+        );
+    });
+    let at_mid = eval(&s, 1.5);
+    assert!(at_mid.errors.is_empty(), "{:?}", at_mid.errors);
+    fn by_name<'a>(ec: &'a bae_anim::EvaluatedComp, n: &str) -> &'a bae_anim::EvaluatedLayer {
+        ec.layers.iter().find(|l| &*l.name == n).unwrap()
+    }
+    assert_eq!(by_name(&at_mid, "A").transform.opacity, 100.0);
+    assert_eq!(by_name(&at_mid, "B").transform.opacity, 100.0);
+    assert_eq!(by_name(&at_mid, "C").transform.opacity, 0.0);
+    assert_eq!(by_name(&at_mid, "A").transform.position.x, 10.0);
+    assert_eq!(by_name(&at_mid, "B").transform.position.x, 110.0);
+    assert_eq!(by_name(&at_mid, "C").transform.position.x, 0.0);
+    assert_eq!(by_name(&at_mid, "R").transform.rotation.z, 22.0);
+    // Strict AE 2026 semantics: bare `time` is not defined inside `.jsx` libraries.
+    assert_eq!(by_name(&at_mid, "Strict").transform.rotation.z, 0.0);
+    // Before marker range: all hidden.
+    let before = eval(&s, 0.5);
+    assert!(before.errors.is_empty(), "{:?}", before.errors);
+    assert_eq!(by_name(&before, "A").transform.opacity, 0.0);
+}
+
 /// One keyframe of another layer's property is found without going through all of them
 /// (#2542: sound turned into keyframes has one for every frame), and it is the one that
 /// counting through them finds. They count in the layer's order, which is the comp's from its
