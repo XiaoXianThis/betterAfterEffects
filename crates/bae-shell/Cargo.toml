@@ -10,6 +10,25 @@ publish.workspace = true
 
 [features]
 profile-sync = ["bae-sync/test-nas", "bae-ui/profile-panels"]
+# Upstream mass-market modules (all disabled by default in personal builds).
+upstream-updater = ["dep:bae-update", "bae-prefs/upstream-updater"]
+upstream-market = [
+    "dep:bae-market",
+    "dep:bae-ui-market",
+    "bae-ui-motion/upstream-market",
+]
+upstream-performance-level = [
+    "bae-prefs/upstream-performance-level",
+    "bae-host/upstream-performance-level",
+    "bae-ui/upstream-performance-level",
+]
+upstream-about-promo = []
+upstream-full = [
+    "upstream-updater",
+    "upstream-market",
+    "upstream-performance-level",
+    "upstream-about-promo",
+]
 
 # The sources are in apps/bae/src. A crate of its own because of how it is compiled: the level set
 # for `bae` is that of the last optimization, of the whole program (Cargo.toml).
@@ -25,7 +44,7 @@ bae-app.workspace = true
 bae-effects.workspace = true
 bae-gpu.workspace = true
 bae-host.workspace = true
-bae-market.workspace = true
+bae-market = { workspace = true, optional = true }
 bae-media.workspace = true
 bae-model.workspace = true
 bae-motion.workspace = true
@@ -40,9 +59,9 @@ bae-cep.workspace = true
 bae-ui.workspace = true
 bae-render = { workspace = true, features = ["media"] }
 bae-vector = { workspace = true, features = ["render"] }
-bae-ui-market.workspace = true
+bae-ui-market = { workspace = true, optional = true }
 bae-ui-motion.workspace = true
-bae-update.workspace = true
+bae-update = { workspace = true, optional = true }
 # Sharing a project through a folder (File > Collaborate).
 # `hub`: File ▸ Collaborate's hub entries (ws://, no TLS yet).
 bae-sync = { workspace = true, features = ["hub"] }

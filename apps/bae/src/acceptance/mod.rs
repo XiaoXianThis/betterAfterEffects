@@ -148,12 +148,15 @@ pub(crate) fn build_app() -> App {
         .add_module(bae_render::RenderModule)
         .add_module(bae_effects::EffectsModule)
         .add_module(bae_motion::MotionModule)
-        .add_module(bae_plugin::PluginModule)
-        .add_module(bae_market::MarketModule)
+        .add_module(bae_plugin::PluginModule);
+    #[cfg(feature = "upstream-market")]
+    builder.add_module(bae_market::MarketModule);
+    builder
         .add_module(crate::shell::ShellModule)
         .add_module(bae_ui_motion::MotionUiModule)
-        .add_module(bae_ui_collab::CollabUiModule)
-        .add_module(bae_ui_market::MarketUiModule);
+        .add_module(bae_ui_collab::CollabUiModule);
+    #[cfg(feature = "upstream-market")]
+    builder.add_module(bae_ui_market::MarketUiModule);
     let _ = builder.register_arc::<dyn bae_render::SourceProvider>(
         bae_vector::SHAPE_PROVIDER,
         Arc::new(bae_vector::render::ShapeProvider::new()),

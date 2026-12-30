@@ -5,8 +5,10 @@ pub(crate) mod about;
 mod card_memory;
 pub(crate) mod clear_cache;
 pub(crate) mod crash_repair;
+#[cfg(any(feature = "upstream-updater", feature = "upstream-about-promo"))]
 pub(crate) mod downloads;
 mod home;
+#[cfg(feature = "upstream-performance-level")]
 pub(crate) mod performance;
 mod renderer;
 pub(crate) mod step_notice;

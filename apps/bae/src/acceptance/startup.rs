@@ -122,13 +122,26 @@ fn version_line_and_about() {
     click_at(&mut h, at.center());
     let opened = bae_platform::Launch::Open(bae_platform::links::REPOSITORY.into());
     assert_eq!(bae_platform::take_launches(), [opened]);
-    let report = h.get_by_label(bae_ui::tr("Report a Problem...")).rect();
-    click_at(&mut h, report.center());
-    let asked = h.state_mut().workspace.take_settings_requests();
-    assert!(
-        asked.contains(&crate::ui::about::REPORT.to_owned()),
-        "{asked:?}"
-    );
+    #[cfg(feature = "upstream-about-promo")]
+    {
+        let report = h.get_by_label(bae_ui::tr("Report a Problem...")).rect();
+        click_at(&mut h, report.center());
+        let asked = h.state_mut().workspace.take_settings_requests();
+        assert!(
+            asked.contains(&crate::ui::about::REPORT.to_owned()),
+            "{asked:?}"
+        );
+    }
+    #[cfg(not(feature = "upstream-about-promo"))]
+    {
+        let logs = h.get_by_label(bae_ui::tr("Open Log Folder")).rect();
+        click_at(&mut h, logs.center());
+        let asked = h.state_mut().workspace.take_settings_requests();
+        assert!(
+            asked.contains(&crate::ui::about::LOGS.to_owned()),
+            "{asked:?}"
+        );
+    }
 }
 
 #[test]

@@ -124,6 +124,7 @@ pub fn run(mut app: App, dirs: AppDirs) -> ExitCode {
         bae_plugin::load_installed(&app);
         bae_aex::load_installed(&mut app, is_subcommand);
     }
+    #[cfg(feature = "upstream-market")]
     if !is_subcommand {
         let runtime = app.resource::<bae_plugin::PluginRuntime>().cloned();
         let runtime = runtime.filter(|_| !global.safe_mode);
@@ -204,7 +205,9 @@ fn plugged_tools(app: &App) -> bae_ui_motion::effects::PluggedTools {
                 ),
             }
         });
+        #[cfg(feature = "upstream-market")]
         let off = runtime.with_host(|host| host.switched_off().to_vec());
+        #[cfg(feature = "upstream-market")]
         let off = off.into_iter().map(|effect| {
             let zh = effect.name_zh.unwrap_or_default();
             let chinese = bae_ui::i18n::lang() == bae_ui::i18n::Lang::Zh && !zh.is_empty();
@@ -218,7 +221,14 @@ fn plugged_tools(app: &App) -> bae_ui_motion::effects::PluggedTools {
                 does: market,
             }
         });
-        scripts.chain(templates).chain(off).collect()
+        #[cfg(feature = "upstream-market")]
+        {
+            scripts.chain(templates).chain(off).collect()
+        }
+        #[cfg(not(feature = "upstream-market"))]
+        {
+            scripts.chain(templates).collect()
+        }
     };
     bae_ui_motion::effects::PluggedTools(Box::new(find))
 }

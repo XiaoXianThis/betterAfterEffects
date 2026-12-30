@@ -279,6 +279,7 @@ enum UserEvent {
     /// File Association).
     AepDefault(crate::file_association::AepDefault),
     /// There is something new about a new version of BAE ([`crate::updates`]).
+    #[cfg(feature = "upstream-updater")]
     Updates,
     /// Plug-ins and scripts lie where BAE does not look for them.
     Misplaced(crate::misplaced::Misplaced),
@@ -504,6 +505,7 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
     }
     // Whether this version is new, waits for a newer one, or has to make room for the old one
     // again: before there is a window. (Not another BAE beside the one that runs.)
+    #[cfg(feature = "upstream-updater")]
     let updates = match (&dirs, &instance) {
         (Some(dirs), Some(_)) => {
             let proxy = std::sync::Mutex::new(proxy.clone());
@@ -719,6 +721,7 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
         workspace.start_without_project();
     }
     if global.smoke_test.is_none() && !global.safe_mode && starts_for_its_user() {
+        #[cfg(feature = "upstream-performance-level")]
         workspace.offer_performance_level();
     }
 
@@ -781,6 +784,7 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
         exit_code: ExitCode::SUCCESS,
         restart: false,
         restart_safe: false,
+        #[cfg(feature = "upstream-updater")]
         restart_updated: false,
         prefs_generation: prefs.generation(),
         prefs,
@@ -810,6 +814,7 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
         agent_pointers: crate::collab::AgentPointers::default(),
         editing_told: crate::collab::EditingTold::default(),
         editing_notice_at: None,
+        #[cfg(feature = "upstream-performance-level")]
         lower_level_offered: false,
         step_notice: Default::default(),
         plugin_failures: Default::default(),
@@ -827,10 +832,16 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
         cep_sessions: Default::default(),
     };
     shell.pending.extend(startup_ae.flatten());
-    shell.workspace.updates = updates.map(|mut updates| {
-        updates.plug_ins = shell.app.resource::<Arc<bae_ui_market::Service>>().cloned();
-        updates
-    });
+    #[cfg(feature = "upstream-updater")]
+    {
+        shell.workspace.updates = updates.map(|mut updates| {
+            #[cfg(feature = "upstream-market")]
+            {
+                updates.plug_ins = shell.app.resource::<Arc<bae_ui_market::Service>>().cloned();
+            }
+            updates
+        });
+    }
     if let Some(discovery) = shell.app.resource::<Arc<crate::cep::Discovery>>() {
         discovery.log();
     }
@@ -877,7 +888,9 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
     muda::MenuEvent::set_event_handler(None::<fn(muda::MenuEvent)>);
     crate::recent::finish();
     let exit_code = shell.exit_code;
+    #[cfg(feature = "upstream-updater")]
     let updates = shell.workspace.updates.take();
+    #[cfg(feature = "upstream-updater")]
     if shell.restart_updated
         && let Some(updates) = updates.as_ref().filter(|u| u.waits())
     {
@@ -945,11 +958,13 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
             .show();
     }
     away.wait();
+    #[cfg(feature = "upstream-updater")]
     install_waiting(updates);
     exit_code
 }
 
 /// BAE is closed: the new version that waits is there at the next start.
+#[cfg(feature = "upstream-updater")]
 fn install_waiting(updates: Option<crate::updates::Updates>) {
     if let Some(updates) = updates.filter(crate::updates::Updates::waits)
         && let Err(problem) = updates.finish(false, None)
@@ -1033,6 +1048,7 @@ struct Shell {
     /// (the drag that started it ending) does not clear it.
     editing_notice_at: Option<Instant>,
     /// The notice of too little graphics memory offered a lower performance level.
+    #[cfg(feature = "upstream-performance-level")]
     lower_level_offered: bool,
     /// What of the last thing the user did could not be done.
     step_notice: ui::step_notice::StepNotice,
@@ -1135,6 +1151,7 @@ struct Shell {
     restart: bool,
     restart_safe: bool,
     /// Again, as the new version that waits.
+    #[cfg(feature = "upstream-updater")]
     restart_updated: bool,
     /// The MCP endpoint agents connect to (not for smoke tests).
     agents: Option<Arc<crate::agent_host::AgentService>>,
@@ -1535,6 +1552,7 @@ impl Shell {
                 return;
             }
             ids::ABOUT => self.workspace.show_about(),
+            #[cfg(feature = "upstream-updater")]
             crate::updates::CHECK => self.workspace.check_for_updates(),
             ids::REVEAL_PROJECT => {
                 if let Some(path) = self.document.location() {
@@ -3158,11 +3176,14 @@ impl Shell {
         };
         let mut notices = runtime.take_notices();
         // (It is off now: the market shows that, and it is not loaded any more.)
-        let off = |n: &bae_plugin::Notice| n.kind == bae_plugin::NoticeKind::TooSlow;
-        if notices.iter().any(off)
-            && let Some(market) = self.app.resource::<Arc<bae_ui_market::Service>>()
+        #[cfg(feature = "upstream-market")]
         {
-            market.read_again();
+            let off = |n: &bae_plugin::Notice| n.kind == bae_plugin::NoticeKind::TooSlow;
+            if notices.iter().any(off)
+                && let Some(market) = self.app.resource::<Arc<bae_ui_market::Service>>()
+            {
+                market.read_again();
+            }
         }
         if self.plugin_failures.collect(&mut notices) {
             let (text, action) = self.plugin_failures.notice();
@@ -3223,6 +3244,7 @@ impl Shell {
             self.set_notice(tr(BORROWED_NOTICE).to_owned());
         }
         // Offered once.
+        #[cfg(feature = "upstream-performance-level")]
         if (out || borrowed)
             && !std::mem::replace(&mut self.lower_level_offered, true)
             && bae_gpu::level::level().lower().is_some()
@@ -4016,7 +4038,9 @@ impl Shell {
     /// lost.
     fn quit(&mut self, event_loop: &ActiveEventLoop, inv: &Invocation) {
         let flag = |key: &str| inv.params.get(key).and_then(|v| v.as_bool()) == Some(true);
+        #[cfg(feature = "upstream-updater")]
         let update = flag(crate::updates::RESTART);
+        #[cfg(feature = "upstream-updater")]
         if update && self.busy().is_some() {
             self.request_redraw();
             return;
@@ -4041,13 +4065,17 @@ impl Shell {
         self.save_window_state();
         event_loop.exit();
         self.restart = flag("restart") && event_loop.exiting();
-        self.restart_updated = update && event_loop.exiting();
+        #[cfg(feature = "upstream-updater")]
+        {
+            self.restart_updated = update && event_loop.exiting();
+        }
         if flag("restart_safe") {
             self.restart_safe = event_loop.exiting();
         }
     }
 
     /// What goes on that ending BAE now would break off, for the box about a new version.
+    #[cfg(any(target_os = "macos", feature = "upstream-updater"))]
     fn busy(&self) -> Option<&'static str> {
         if crate::view_state::rendering(&self.app).is_some() {
             Some(tr(
@@ -4732,6 +4760,7 @@ impl Shell {
                 (view.status).say(tr(CARD_NOTICE).replace("{card}", &card));
             }
             self.last_present = Some(Instant::now());
+            #[cfg(feature = "upstream-updater")]
             if let Some(updates) = &mut self.workspace.updates {
                 updates.window_shown(Instant::now());
             }
@@ -5603,6 +5632,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.workspace.set_aep_default(&state);
                 self.request_redraw();
             }
+            #[cfg(feature = "upstream-updater")]
             UserEvent::Updates => {
                 if self.workspace.shows_updates() {
                     self.request_redraw();
@@ -5815,7 +5845,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.document.note_activity();
         }
         bae_gpu::warm_up::set_playing(playing);
+        #[cfg(any(target_os = "macos", feature = "upstream-updater"))]
         let busy = self.busy().is_some();
+        #[cfg(feature = "upstream-updater")]
         if let Some(updates) = &self.workspace.updates {
             updates.hold(playing || busy);
         }
@@ -5882,6 +5914,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         // resize); with none pending, sleep until the next event.
         let now = Instant::now();
         let mut deadline: Option<Instant> = self.look_at_displays(now);
+        #[cfg(feature = "upstream-updater")]
         if self.workspace.updates.is_some() {
             let busy = self.busy();
             if self.workspace.busy != busy {
@@ -6001,6 +6034,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         if mac_quit::ends() {
             crate::recent::finish();
             self.document.take_put_away().wait();
+            #[cfg(feature = "upstream-updater")]
             install_waiting(self.workspace.updates.take());
         }
     }

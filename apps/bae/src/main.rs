@@ -53,6 +53,7 @@ mod ui;
 #[cfg(test)]
 mod ui_text;
 mod unlike_illustrator;
+#[cfg(feature = "upstream-updater")]
 mod updates;
 mod view_state;
 mod windowless;
@@ -74,6 +75,7 @@ pub fn main() -> ExitCode {
     {
         return expr_corpus::run(std::path::Path::new(directory));
     }
+    #[cfg(feature = "upstream-updater")]
     if let Some(done) = bae_update::step_if_asked(&this_product()) {
         return done;
     }
@@ -98,6 +100,7 @@ pub fn main() -> ExitCode {
 }
 
 /// What `bae update` and the window bring up to date.
+#[cfg(feature = "upstream-updater")]
 fn this_product() -> bae_update::Product {
     let mut product = bae_update::Product::bae(bae_platform::VERSION);
     // Personal custom fork: disable automatic checks and prevent upstream
@@ -201,8 +204,10 @@ fn assemble_modules(mut builder: AppBuilder) -> AppBuilder {
         .add_module(model_cli::ModelCliModule)
         .add_module(mcp_cli::McpCliModule)
         // `bae pack`: one self-contained .baez (bae-package).
-        .add_module(pack_cli::PackCliModule)
-        .add_module(bae_update::UpdateCliModule(this_product))
+        .add_module(pack_cli::PackCliModule);
+    #[cfg(feature = "upstream-updater")]
+    builder.add_module(bae_update::UpdateCliModule(this_product));
+    builder
         .add_module(bae_render::RenderModule)
         // Built-in effects (07) in the effect registries renderers and the UI read.
         .add_module(bae_effects::EffectsModule)
@@ -210,16 +215,19 @@ fn assemble_modules(mut builder: AppBuilder) -> AppBuilder {
         .add_module(bae_motion::MotionModule)
         // `script.run`: AE-style scripts (File > Scripts, `bae --headless`, MCP).
         // Plugin host: `bae plugin check|list`; plugin effects in the app registries.
-        .add_module(bae_plugin::PluginModule)
-        // `bae plugin install|remove|enable|disable|info|pack`.
-        .add_module(bae_market::MarketModule)
+        .add_module(bae_plugin::PluginModule);
+    // `bae plugin install|remove|enable|disable|info|pack`.
+    #[cfg(feature = "upstream-market")]
+    builder.add_module(bae_market::MarketModule);
+    builder
         .add_module(shell::ShellModule)
         // Motion workspace panels (project, composition, timeline …).
         .add_module(bae_ui_motion::MotionUiModule)
         // Window ▸ Version History, File ▸ Save Version….
-        .add_module(bae_ui_collab::CollabUiModule)
-        // Window ▸ Plug-in Market….
-        .add_module(bae_ui_market::MarketUiModule);
+        .add_module(bae_ui_collab::CollabUiModule);
+    // Window ▸ Plug-in Market….
+    #[cfg(feature = "upstream-market")]
+    builder.add_module(bae_ui_market::MarketUiModule);
     // Layer sources drawn by other workstreams (05: shape and text layers), used by the
     // renderer and `bae render`.
     if let Err(error) = builder.register_arc::<dyn bae_render::SourceProvider>(

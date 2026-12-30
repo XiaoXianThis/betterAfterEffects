@@ -134,8 +134,10 @@ const BAE_ONLY: &[&str] = &[
     // Window ▸ Activity Log (#1267).
     "shell.window.activity_log",
     // Help ▸ Check for Updates….
+    #[cfg(feature = "upstream-updater")]
     "shell.help.check_updates",
     // Window ▸ Plug-in Market….
+    #[cfg(feature = "upstream-market")]
     "shell.window.plugin_market",
 ];
 

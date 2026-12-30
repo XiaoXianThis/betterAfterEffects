@@ -4,43 +4,56 @@
 
 use bae_platform::links;
 use bae_ui::a11y::Accessible as _;
+#[cfg(feature = "upstream-about-promo")]
 use bae_ui::icons::{self, Icon};
 use bae_ui::settings::HostPage;
 use bae_ui::theme::{self, color};
 use bae_ui::{dialog, widgets};
-use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
+use egui::{Color32, Sense, Stroke, Ui, vec2};
+#[cfg(feature = "upstream-about-promo")]
+use egui::{Pos2, Rect, TextureHandle, pos2};
 
 use crate::i18n::tr;
 
 /// Who makes BAE, by the names they go by in public, in the Chinese program and in others:
 /// these two and no other. Then what their site calls itself.
+#[cfg(feature = "upstream-about-promo")]
 const MAKER: [&str; 2] = ["爱学习的LLLL", "FELIXDAD"];
+#[cfg(feature = "upstream-about-promo")]
 const STUDIO: &str = "RimLight Studio";
 /// A picture of theirs, shown round: a square PNG of twice [`FACE_SIZE`], at most 40 KB. None:
 /// a ball with a light behind its edge ([`rim_light`]).
+#[cfg(feature = "upstream-about-promo")]
 const FACE: Option<&[u8]> = None;
+#[cfg(feature = "upstream-about-promo")]
 const FACE_SIZE: f32 = 40.0;
 /// What they say to everybody, in their words ([`ZH`] has them as they wrote them).
 /// From the next version after New Year's Day on without the New Year in it, in both.
+#[cfg(feature = "upstream-about-promo")]
 const WISH: &str = "Stay passionate, stay curious, stay humble. I wish everyone good health, and a happy New Year.";
 
 /// A link with a card of its own: what it is called and what is written below (both for [`tr`];
 /// nothing: the address), where it leads, its sign.
+#[cfg(feature = "upstream-about-promo")]
 type Link = (&'static str, &'static str, &'static str, Sign);
 
+#[cfg(feature = "upstream-about-promo")]
 enum Sign {
     Icon(Icon),
     Letter(&'static str),
 }
+#[cfg(feature = "upstream-about-promo")]
 use Sign::{Icon as Drawn, Letter};
 
 /// The maker's own pages. One more place is one more line here.
+#[cfg(feature = "upstream-about-promo")]
 #[rustfmt::skip]
 const PAGES: &[Link] = &[
     ("GitHub", MAKER[1], "https://github.com/FELIXDAD", Letter("G")),
     ("Bilibili", "UID 18607843", "https://space.bilibili.com/18607843", Letter("B")),
     ("Website", "", links::SITE, Drawn(Icon::Home)),
 ];
+#[cfg(feature = "upstream-about-promo")]
 #[rustfmt::skip]
 const PROJECT: &[Link] = &[
     ("Repository", "", links::REPOSITORY, Drawn(Icon::Flowchart)),
@@ -55,20 +68,32 @@ pub const LOGS: &str = "about.logs";
 
 /// The picture of the QQ group, a code to scan: as QQ makes it, in fewer colours. It says
 /// [`links::JOIN_QQ_GROUP`].
+#[cfg(feature = "upstream-about-promo")]
 const GROUP: &[u8] = include_bytes!("../../../../assets/about/qq-group-1.png");
 /// Its name where the program does not speak Chinese.
+#[cfg(feature = "upstream-about-promo")]
 const GROUP_NAME: &str = "BAE Users Group 1 (in Chinese)";
 /// How large it is shown, in points: its own pixels where a point has two.
+#[cfg(feature = "upstream-about-promo")]
 const GROUP_SIZE: f32 = 180.0;
 const ICON_SIZE: f32 = 84.0;
 /// A card is at least this wide, and this high.
+#[cfg(feature = "upstream-about-promo")]
 const CARD: egui::Vec2 = vec2(168.0, 52.0);
 /// Between the cards.
+#[cfg(feature = "upstream-about-promo")]
 const GAP: f32 = 8.0;
+#[cfg(feature = "upstream-about-promo")]
 const HOW_TO_REPORT: &str = "Opens GitHub with BAE's version, the system and the graphics card filled in. Nothing is sent before you submit it there.";
 /// What BAE is short for.
 const FULL_NAME: &str = "BetterEffects";
 const INDEPENDENT: &str = "Works with After Effects projects. BAE is an independent program and is not affiliated with Adobe. After Effects is a trademark of Adobe.";
+/// Personal build subtitle and open-source attribution.
+#[cfg(not(feature = "upstream-about-promo"))]
+const PERSONAL_SUBTITLE: &str = "Personal custom build based on BetterEffects (Apache-2.0).";
+#[cfg(not(feature = "upstream-about-promo"))]
+const ATTRIBUTION: &str =
+    "Built on the open-source BetterEffects project under the Apache-2.0 License.";
 /// How long "Copied" stays, in seconds.
 const COPIED: f64 = 1.5;
 
@@ -81,40 +106,70 @@ pub const ZH: &[(&str, &str)] = &[
     ("Report a Problem...", "报告问题..."),
     ("Click to copy", "点一下复制"),
     ("Copied", "已复制"),
+    ("Version", "版本"),
+    ("License", "许可证"),
+    ("Runs on", "系统"),
+    ("Open Log Folder", "打开日志文件夹"),
+    #[cfg(not(feature = "upstream-about-promo"))]
+    (
+        PERSONAL_SUBTITLE,
+        "基于开源项目 BetterEffects（Apache-2.0）构建的个人定制版。",
+    ),
+    #[cfg(not(feature = "upstream-about-promo"))]
+    ("Open-Source Attribution", "开源致谢与许可"),
+    #[cfg(not(feature = "upstream-about-promo"))]
+    (
+        ATTRIBUTION,
+        "基于开源项目 BetterEffects 构建，遵循 Apache-2.0 许可证。",
+    ),
+    #[cfg(not(feature = "upstream-about-promo"))]
+    ("Upstream Repository:", "上游仓库："),
+    #[cfg(feature = "upstream-about-promo")]
     ("What's New", "更新了什么"),
+    #[cfg(feature = "upstream-about-promo")]
     (
         "A free, open-source After Effects alternative.",
         "开源、免费的 AE 替代品。",
     ),
+    #[cfg(feature = "upstream-about-promo")]
     (
         "Open your .aep directly and keep your AE plug-ins and scripts.",
         "直接打开你的 .aep，AE 的插件和脚本接着用。",
     ),
-    ("Version", "版本"),
-    ("License", "许可证"),
-    ("Runs on", "系统"),
+    #[cfg(feature = "upstream-about-promo")]
     (
         WISH,
         "保持热爱，保持好学，保持谦虚，最后祝大家有个好的身体，元旦快乐",
     ),
+    #[cfg(feature = "upstream-about-promo")]
     ("Website", "个人网站"),
+    #[cfg(feature = "upstream-about-promo")]
     ("Bilibili", "B 站主页"),
+    #[cfg(feature = "upstream-about-promo")]
     ("UID 18607843", MAKER[0]),
+    #[cfg(feature = "upstream-about-promo")]
     ("Repository", "GitHub 仓库"),
-    ("Open Log Folder", "打开日志文件夹"),
+    #[cfg(feature = "upstream-about-promo")]
     (
         HOW_TO_REPORT,
         "会打开 GitHub，填好 BAE 版本、系统和显卡，其余的你来写。在那边点提交之前，什么都不会发出去。",
     ),
+    #[cfg(feature = "upstream-about-promo")]
     ("Video Introduction (in Chinese)", "视频介绍"),
+    #[cfg(feature = "upstream-about-promo")]
     ("QQ Group", "QQ 群"),
+    #[cfg(feature = "upstream-about-promo")]
     (GROUP_NAME, links::QQ_GROUP_NAME),
+    #[cfg(feature = "upstream-about-promo")]
     (
         "Scan the code with QQ, or click it.",
         "用 QQ 扫这个码，或者点它。",
     ),
+    #[cfg(feature = "upstream-about-promo")]
     ("Group number: {number}", "群号：{number}"),
+    #[cfg(feature = "upstream-about-promo")]
     ("Copy Number", "复制群号"),
+    #[cfg(feature = "upstream-about-promo")]
     ("Join the QQ Group", "加入 QQ 群"),
 ];
 
@@ -125,7 +180,9 @@ pub fn page() -> HostPage {
 
 #[derive(Default)]
 struct About {
+    #[cfg(feature = "upstream-about-promo")]
     group: Option<TextureHandle>,
+    #[cfg(feature = "upstream-about-promo")]
     face: Option<TextureHandle>,
     /// What was copied last, and when.
     copied: Option<(&'static str, f64)>,
@@ -158,6 +215,7 @@ fn heading(ui: &mut Ui, text: &str) {
 }
 
 /// The ground of a card.
+#[cfg(feature = "upstream-about-promo")]
 fn plate(hovered: bool) -> (Color32, Stroke) {
     let line = if hovered {
         color::ACCENT
@@ -212,6 +270,7 @@ fn badge(ui: &mut Ui, word: &str, what: &str, label: &str, sense: Sense) -> egui
 }
 
 /// The picture `file` in a circle, kept in `texture`.
+#[cfg(feature = "upstream-about-promo")]
 fn face(ui: &mut Ui, texture: &mut Option<TextureHandle>, file: &[u8]) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(FACE_SIZE), Sense::hover());
     if texture.is_none() {
@@ -229,6 +288,7 @@ fn face(ui: &mut Ui, texture: &mut Option<TextureHandle>, file: &[u8]) {
 }
 
 /// A ball in the dark with a light behind its edge.
+#[cfg(feature = "upstream-about-promo")]
 fn rim_light(ui: &mut Ui, side: f32) {
     const STEPS: i32 = 40;
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
@@ -250,6 +310,7 @@ fn rim_light(ui: &mut Ui, side: f32) {
 }
 
 /// The cards of `links`, up to three side by side where there is room.
+#[cfg(feature = "upstream-about-promo")]
 fn cards(ui: &mut Ui, links: &[Link]) {
     let room = ui.available_width();
     let fit = (((room + GAP) / (CARD.x + GAP)) as usize).clamp(1, 3);
@@ -268,6 +329,7 @@ fn cards(ui: &mut Ui, links: &[Link]) {
 }
 
 /// One link: its sign, its name with a line below, and an arrow that says it leads out.
+#[cfg(feature = "upstream-about-promo")]
 fn card(ui: &mut Ui, width: f32, (name, below, address, sign): &Link) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, CARD.y), Sense::click());
     let resp = resp.labeled(egui::WidgetType::Link, tr(name));
@@ -325,6 +387,7 @@ fn card(ui: &mut Ui, width: f32, (name, below, address, sign): &Link) {
 
 impl About {
     /// Draws the page; what was pressed that the shell runs.
+    #[cfg(feature = "upstream-about-promo")]
     fn ui(&mut self, ui: &mut Ui) -> Option<&'static str> {
         let mut pressed = None;
         // (The scroll bar comes over the right edge.)
@@ -378,19 +441,54 @@ impl About {
         pressed
     }
 
-    /// Its name, what it is, the badges, and what is about this version.
-    fn head(&mut self, ui: &mut Ui, pressed: &mut Option<&'static str>) {
-        ui.horizontal(|ui| {
-            let name = egui::RichText::new(bae_platform::APP_NAME).font(bold(ui, 26.0));
-            ui.label(name.color(color::TEXT_STRONG));
-            let full = egui::RichText::new(FULL_NAME).size(16.0);
-            ui.label(full.color(color::TEXT));
+    /// Minimal personal About page: version, license, open-source attribution and log folder.
+    #[cfg(not(feature = "upstream-about-promo"))]
+    fn ui(&mut self, ui: &mut Ui) -> Option<&'static str> {
+        let mut pressed = None;
+        ui.set_max_width(ui.available_width() - 8.0);
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            icon(ui, ICON_SIZE);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let name = egui::RichText::new(bae_platform::APP_NAME).font(bold(ui, 26.0));
+                    ui.label(name.color(color::TEXT_STRONG));
+                    let full = egui::RichText::new(FULL_NAME).size(16.0);
+                    ui.label(full.color(color::TEXT));
+                });
+                let subtitle = egui::RichText::new(tr(PERSONAL_SUBTITLE));
+                ui.add(egui::Label::new(subtitle.color(color::TEXT)).wrap());
+                ui.add_space(4.0);
+                self.badges(ui);
+            });
         });
-        let what = egui::RichText::new(tr("A free, open-source After Effects alternative."));
-        ui.label(what.font(bold(ui, 13.0)).color(color::TEXT_STRONG));
-        let more = tr("Open your .aep directly and keep your AE plug-ins and scripts.");
-        ui.add(egui::Label::new(more).wrap());
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(dim(tr(INDEPENDENT)).font(theme::small())).wrap());
+
+        heading(ui, tr("Open-Source Attribution"));
         ui.add_space(2.0);
+        ui.add(egui::Label::new(dim(tr(ATTRIBUTION))).wrap());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(dim(tr("Upstream Repository:")));
+            if widgets::link(ui, short(links::REPOSITORY))
+                .on_hover_text(links::REPOSITORY)
+                .clicked()
+            {
+                open(links::REPOSITORY);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if dialog::button(ui, tr("Open Log Folder"), 0.0).clicked() {
+                pressed = Some(LOGS);
+            }
+        });
+        ui.add_space(8.0);
+        pressed
+    }
+
+    fn badges(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let all = super::workspace::about_version();
@@ -413,11 +511,31 @@ impl About {
             badge(ui, tr("Runs on"), systems, systems, Sense::hover());
             self.say_copied(ui, "version");
         });
+    }
+
+    /// Its name, what it is, the badges, and what is about this version.
+    #[cfg(feature = "upstream-about-promo")]
+    fn head(&mut self, ui: &mut Ui, pressed: &mut Option<&'static str>) {
+        ui.horizontal(|ui| {
+            let name = egui::RichText::new(bae_platform::APP_NAME).font(bold(ui, 26.0));
+            ui.label(name.color(color::TEXT_STRONG));
+            let full = egui::RichText::new(FULL_NAME).size(16.0);
+            ui.label(full.color(color::TEXT));
+        });
+        let what = egui::RichText::new(tr("A free, open-source After Effects alternative."));
+        ui.label(what.font(bold(ui, 13.0)).color(color::TEXT_STRONG));
+        let more = tr("Open your .aep directly and keep your AE plug-ins and scripts.");
+        ui.add(egui::Label::new(more).wrap());
+        ui.add_space(2.0);
+        self.badges(ui);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            #[cfg(feature = "upstream-updater")]
             if dialog::button(ui, tr("Check for Updates..."), 0.0).clicked() {
                 *pressed = Some(crate::updates::CHECK_NOW);
             }
+            #[cfg(not(feature = "upstream-updater"))]
+            let _ = pressed;
             if dialog::button(ui, tr("What's New"), 0.0).clicked() {
                 open(&links::github_downloads(Some(bae_platform::VERSION)));
             }
@@ -431,6 +549,7 @@ impl About {
     }
 
     /// Who makes it: the name, the studio, and what they say.
+    #[cfg(feature = "upstream-about-promo")]
     fn maker(&mut self, ui: &mut Ui) {
         let chinese = bae_ui::i18n::lang() == bae_ui::Lang::Zh;
         ui.horizontal(|ui| {
@@ -453,6 +572,7 @@ impl About {
     }
 
     /// The group's name and number, beside its picture.
+    #[cfg(feature = "upstream-about-promo")]
     fn group(&mut self, ui: &mut Ui) {
         let name = egui::RichText::new(tr(GROUP_NAME)).font(bold(ui, 12.5));
         ui.label(name.color(color::TEXT_STRONG));
@@ -489,6 +609,7 @@ impl About {
     }
 
     /// The group's picture; a click opens the group in QQ.
+    #[cfg(feature = "upstream-about-promo")]
     fn picture(&mut self, ui: &mut Ui) {
         if self.group.is_none() {
             let image = decoded(GROUP);
@@ -517,6 +638,7 @@ impl About {
     }
 }
 
+#[cfg(feature = "upstream-about-promo")]
 fn decoded(file: &[u8]) -> Option<egui::ColorImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -567,6 +689,7 @@ mod tests {
     use bae_platform::Launch;
     use egui_kittest::kittest::Queryable as _;
 
+    #[cfg(feature = "upstream-about-promo")]
     #[test]
     fn every_button_of_the_page_does_what_it_says() {
         #[derive(Default)]
@@ -612,13 +735,15 @@ mod tests {
                 "{label}"
             );
         }
-        for (label, request) in [
+        let buttons: &[(&str, &str)] = &[
+            #[cfg(feature = "upstream-updater")]
             ("Check for Updates...", crate::updates::CHECK_NOW),
             ("Report a Problem...", REPORT),
             ("Open Log Folder", LOGS),
-        ] {
+        ];
+        for (label, request) in buttons {
             click(&mut h, tr(label));
-            assert_eq!(h.state().pressed.last(), Some(&request), "{label}");
+            assert_eq!(h.state().pressed.last(), Some(request), "{label}");
         }
         assert!(h.query_by_label(FULL_NAME).is_some());
         assert!(h.query_by_label(tr(INDEPENDENT)).is_some());
@@ -627,7 +752,42 @@ mod tests {
         assert!(h.query_by_label(tr("Copied")).is_some());
     }
 
+    #[cfg(not(feature = "upstream-about-promo"))]
+    #[test]
+    fn personal_about_page_omits_promo_and_keeps_attribution() {
+        #[derive(Default)]
+        struct State {
+            pressed: Vec<&'static str>,
+        }
+        let mut page = page();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(600.0, 520.0))
+            .build_ui_state(
+                move |ui, state: &mut State| state.pressed.extend(page(ui)),
+                State::default(),
+            );
+        h.run();
+        let _ = bae_platform::take_launches();
+        let license = tr("License: {license}").replace("{license}", "Apache-2.0");
+        h.get_by_label(&license).click();
+        h.run_steps(3);
+        assert_eq!(
+            bae_platform::take_launches(),
+            [Launch::Open(links::LICENSE.into())]
+        );
+        h.get_by_label(tr("Open Log Folder")).click();
+        h.run_steps(3);
+        assert_eq!(h.state().pressed.last(), Some(&LOGS));
+        assert!(h.query_by_label(FULL_NAME).is_some());
+        assert!(h.query_by_label(tr(INDEPENDENT)).is_some());
+        assert!(h.query_by_label(tr("Open-Source Attribution")).is_some());
+        assert!(h.query_by_label("Bilibili").is_none());
+        assert!(h.query_by_label("Join the QQ Group").is_none());
+        assert!(h.query_by_label("Check for Updates...").is_none());
+    }
+
     /// A picture instead of the ball: it is read once, and small enough.
+    #[cfg(feature = "upstream-about-promo")]
     #[test]
     fn there_is_a_place_for_a_face() {
         let mut texture = None;
@@ -640,6 +800,7 @@ mod tests {
     }
 
     /// It is there, with its corners cut and its dots light on dark.
+    #[cfg(feature = "upstream-about-promo")]
     #[test]
     fn the_picture_is_read() {
         let image = decoded(GROUP).unwrap();

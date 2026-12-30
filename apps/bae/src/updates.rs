@@ -66,6 +66,7 @@ pub struct Updates {
     /// The box is up.
     open: bool,
     /// Looks for new versions of plug-ins on the same occasions.
+    #[cfg(feature = "upstream-market")]
     pub plug_ins: Option<Arc<bae_ui_market::Service>>,
     /// How high it was the last time.
     height: f32,
@@ -121,6 +122,7 @@ impl Updates {
             asked: false,
             closed: None,
             open: false,
+            #[cfg(feature = "upstream-market")]
             plug_ins: None,
             height: 0.0,
         })
@@ -160,6 +162,7 @@ impl Updates {
         if self.by_itself() {
             self.asked = false;
             self.updater.look(false, self.downloads_first());
+            #[cfg(feature = "upstream-market")]
             if let Some(plug_ins) = &self.plug_ins {
                 plug_ins.keep_up();
             }
@@ -174,6 +177,7 @@ impl Updates {
         self.closed = None;
         self.news = None;
         self.updater.look(true, self.downloads_first());
+        #[cfg(feature = "upstream-market")]
         if let Some(plug_ins) = &self.plug_ins {
             plug_ins.check_now();
         }
@@ -190,6 +194,7 @@ impl Updates {
     /// another one then, either.
     pub fn hold(&self, hold: bool) {
         self.updater.hold(hold);
+        #[cfg(feature = "upstream-market")]
         if let Some(plug_ins) = &self.plug_ins {
             let prefs = self.prefs.current();
             plug_ins.set(hold, prefs.bool(AUTOMATICALLY) && prefs.bool(PLUG_INS));
@@ -626,6 +631,7 @@ mod tests {
             asked: false,
             closed: None,
             open: false,
+            #[cfg(feature = "upstream-market")]
             plug_ins: None,
             height: 0.0,
         };

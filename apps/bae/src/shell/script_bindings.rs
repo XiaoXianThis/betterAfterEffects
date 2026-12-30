@@ -2,7 +2,9 @@
 
 use bae_app::{AppBuilder, Owner, Registry};
 use bae_plugin::scripts::{ScriptBindings, ScriptEntry, SwitchedOff, TemplateEntry};
-use bae_ui::{Binding, Chord, Invocation, KeymapBindings, MenuItemSpec};
+#[cfg(feature = "upstream-market")]
+use bae_ui::Invocation;
+use bae_ui::{Binding, Chord, KeymapBindings, MenuItemSpec};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -82,6 +84,7 @@ impl ScriptBindings for Bindings {
         let owner = Owner::module("bae-plugin-switched-off");
         self.menu.batch(|tx| {
             tx.unregister_owner(&owner);
+            #[cfg(feature = "upstream-market")]
             for effect in effects {
                 let Invocation { id, mut params } = Invocation::plugin_market();
                 params["search"] = effect.name.as_str().into();
@@ -98,6 +101,8 @@ impl ScriptBindings for Bindings {
                     tracing::warn!("{error}");
                 }
             }
+            #[cfg(not(feature = "upstream-market"))]
+            let _ = effects;
         });
     }
 }

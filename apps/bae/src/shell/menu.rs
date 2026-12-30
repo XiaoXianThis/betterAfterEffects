@@ -202,6 +202,7 @@ pub fn extra_items() -> Vec<(&'static str, MenuItemSpec)> {
             .checked_when(move |cx| cx.panel_open(&open))
     };
     vec![
+        #[cfg(feature = "upstream-updater")]
         (
             "shell.help.check_updates",
             MenuItemSpec::new(&["Help"], "Check for Updates...", crate::updates::CHECK)
@@ -233,6 +234,7 @@ pub fn extra_items() -> Vec<(&'static str, MenuItemSpec)> {
             collab_panel("version_history", "Version History", 3),
         ),
         ("shell.window.history", panel("history", "History", 1)),
+        #[cfg(feature = "upstream-market")]
         (
             "shell.window.plugin_market",
             // Beside AE's Extensions (the third group, its sixth line): below all the panels

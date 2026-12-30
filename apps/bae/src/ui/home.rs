@@ -38,6 +38,7 @@ pub(super) enum Choice {
     NewProject,
     OpenProject,
     Open(PathBuf),
+    #[cfg(feature = "upstream-market")]
     PluginMarket,
     ImportFromAe,
     /// The offer to do that is not to come again.
@@ -147,15 +148,18 @@ fn contents(ui: &egui::Ui, r: Rect, recent: &[Row], now: u64, ae: Option<&str>) 
         TEXT,
     );
     // BAE's own.
-    let market = text_button(ui, pos2(x0 + 26.0, home + 22.0), tr("Plug-in Market"), true);
-    icons::paint(
-        &p,
-        Rect::from_center_size(pos2(x0 + 21.0, home + 37.5), Vec2::splat(16.0)),
-        Icon::Fx,
-        TEXT,
-    );
-    if market.clicked() {
-        choice = Some(Choice::PluginMarket);
+    #[cfg(feature = "upstream-market")]
+    {
+        let market = text_button(ui, pos2(x0 + 26.0, home + 22.0), tr("Plug-in Market"), true);
+        icons::paint(
+            &p,
+            Rect::from_center_size(pos2(x0 + 21.0, home + 37.5), Vec2::splat(16.0)),
+            Icon::Fx,
+            TEXT,
+        );
+        if market.clicked() {
+            choice = Some(Choice::PluginMarket);
+        }
     }
     // AE's team projects (Creative Cloud): none in BAE yet.
     for (label, from_bottom) in [("New Team Project", 104.0), ("Open Team Project", 62.0)] {

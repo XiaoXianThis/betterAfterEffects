@@ -355,9 +355,15 @@ pub fn plugin_notice_template(kind: bae_plugin::NoticeKind) -> &'static str {
             "{plugin} took {detail} of memory and was stopped before the computer ran out: try \
              smaller settings."
         }
+        #[cfg(feature = "upstream-market")]
         K::TooSlow => {
             "“{detail}” takes too long on this graphics card and could hang the computer. Its \
              plug-in was switched off: Window > Plug-in Market > Installed."
+        }
+        #[cfg(not(feature = "upstream-market"))]
+        K::TooSlow => {
+            "“{detail}” takes too long on this graphics card and could hang the computer. Its \
+             plug-in was switched off."
         }
         K::Says => "{plugin} says: {detail}",
         K::NoOwnBlur => {
@@ -500,14 +506,17 @@ pub struct Workspace {
     /// The page Preferences showed last.
     settings_page: Option<&'static str>,
     /// The first start with performance levels asks for one.
+    #[cfg(feature = "upstream-performance-level")]
     first_level: Option<super::performance::FirstLevel>,
     /// Who has the graphics card's memory, on Preferences' page of it.
     card_memory: super::card_memory::CardMemory,
     /// AE-style alerts in turn (the first shows), over everything else.
     alerts: std::collections::VecDeque<PendingAlert>,
     /// New versions of BAE; none in tests and where nobody looks.
+    #[cfg(feature = "upstream-updater")]
     pub updates: Option<crate::updates::Updates>,
     /// Why BAE cannot be restarted for one now ([`Self::updates`]), as the shell knows.
+    #[cfg(feature = "upstream-updater")]
     pub busy: Option<&'static str>,
 }
 
@@ -556,6 +565,10 @@ impl Workspace {
             app.resource::<bae_platform::AppDirs>()
                 .map(|d| d.config.join(bae_ui::workbench::SHORTCUT_PRESETS_FOLDER)),
         );
+        #[cfg(feature = "upstream-updater")]
+        let unused_buttons = super::downloads::unused_buttons();
+        #[cfg(not(feature = "upstream-updater"))]
+        let unused_buttons: [&str; 0] = [];
         Self {
             workbench,
             fullscreen_before_preview: None,
@@ -574,10 +587,13 @@ impl Workspace {
             host_requests: Vec::new(),
             aep_query: false,
             settings_page: None,
+            #[cfg(feature = "upstream-performance-level")]
             first_level: None,
             card_memory: Default::default(),
             alerts: std::collections::VecDeque::new(),
+            #[cfg(feature = "upstream-updater")]
             updates: None,
+            #[cfg(feature = "upstream-updater")]
             busy: None,
             prefs,
             settings: bae_ui::settings::SettingsDialog::default()
@@ -602,14 +618,17 @@ impl Workspace {
                     bae_ui::settings::IMPORT_SKIN,
                     IMPORT_FROM_AE,
                     bae_ui::settings::EXPORT_SKIN,
+                    #[cfg(feature = "upstream-updater")]
                     crate::updates::CHECK_NOW,
+                    #[cfg(feature = "upstream-updater")]
                     super::downloads::BUTTONS[0],
+                    #[cfg(feature = "upstream-updater")]
                     super::downloads::BUTTONS[1],
                     crate::folders::ADD,
                     crate::folders::AGAIN,
                 ])
                 .with_row_buttons(crate::folders::ROW_BUTTONS)
-                .without_buttons(&super::downloads::unused_buttons())
+                .without_buttons(&unused_buttons)
                 .with_about(super::about::page()),
         }
         .with_file_association_unknown()
@@ -645,6 +664,7 @@ impl Workspace {
     /// Opens Preferences (macOS: Settings) on `page` (`general`, …).
     pub fn show_settings(&mut self, page: Option<&str>) {
         let current = self.prefs.current();
+        #[cfg(feature = "upstream-performance-level")]
         self.settings.set_levels(bae_ui::settings::Levels {
             automatic: bae_gpu::level::automatic().key(),
             details: bae_host::prefs::level_details,
@@ -717,10 +737,12 @@ impl Workspace {
                 self.ae_import_asked = true;
                 return false;
             }
+            #[cfg(feature = "upstream-updater")]
             if id == crate::updates::CHECK_NOW {
                 self.check_for_updates();
                 return false;
             }
+            #[cfg(feature = "upstream-updater")]
             if let Some(page) = super::downloads::page_of(id) {
                 bae_platform::open(std::path::Path::new(&page));
                 return false;
@@ -738,12 +760,14 @@ impl Workspace {
 
     /// Whether the window has anything about a new version in it, or will: only then it is
     /// drawn again for one (looking for one and finding none draws nothing).
+    #[cfg(feature = "upstream-updater")]
     pub fn shows_updates(&self) -> bool {
         let updates = self.updates.as_ref();
         updates.is_some_and(|u| u.shows() || self.settings.is_open())
     }
 
     /// Help ▸ Check for Updates…, and the button in Preferences.
+    #[cfg(feature = "upstream-updater")]
     pub fn check_for_updates(&mut self) {
         if let Some(updates) = &mut self.updates {
             updates.check();
@@ -970,21 +994,30 @@ impl Workspace {
 
     /// BAE starts for its user, with a window: the performance level is asked for if it never
     /// was.
+    #[cfg(feature = "upstream-performance-level")]
     pub fn offer_performance_level(&mut self) {
         self.first_level = super::performance::FirstLevel::new(&self.prefs.current());
     }
 
     /// Whether that window is there: it waits for whatever else asks something.
     fn asks_for_level(&self) -> bool {
-        self.first_level.is_some()
-            && bae_gpu::level::machine().is_some()
-            && self.crash_repair.is_none()
-            && self.alerts.is_empty()
-            && self.clear_cache.is_none()
-            && self.ae_import.is_none()
-            && !self.settings.is_open()
+        #[cfg(feature = "upstream-performance-level")]
+        {
+            self.first_level.is_some()
+                && bae_gpu::level::machine().is_some()
+                && self.crash_repair.is_none()
+                && self.alerts.is_empty()
+                && self.clear_cache.is_none()
+                && self.ae_import.is_none()
+                && !self.settings.is_open()
+        }
+        #[cfg(not(feature = "upstream-performance-level"))]
+        {
+            false
+        }
     }
 
+    #[cfg(feature = "upstream-performance-level")]
     fn show_first_level(&mut self, ctx: &egui::Context) -> Option<Invocation> {
         if !self.asks_for_level() {
             return None;
@@ -1143,6 +1176,7 @@ impl Workspace {
         resources: &Resources,
     ) -> Vec<Invocation> {
         let answered = self.show_alert(ui.ctx());
+        #[cfg(feature = "upstream-updater")]
         if self.settings.is_open()
             && let Some(updates) = &self.updates
         {
@@ -1159,11 +1193,13 @@ impl Workspace {
         }
         let mut out = self.frame_ui(ui, status, doc, resources);
         out.extend(answered);
+        #[cfg(feature = "upstream-updater")]
         out.extend(self.show_updates(ui.ctx(), resources));
         out
     }
 
     /// The box about a new version, over everything but a playback on the whole screen.
+    #[cfg(feature = "upstream-updater")]
     fn show_updates(&mut self, ctx: &egui::Context, resources: &Resources) -> Option<Invocation> {
         let updates = self.updates.as_mut()?;
         let session = resources.get::<bae_ui_motion::SharedSession>();
@@ -1431,6 +1467,7 @@ impl Workspace {
                         bae_ui::action::ids::OPEN_PROJECT,
                         serde_json::json!({ "path": path }),
                     )),
+                    #[cfg(feature = "upstream-market")]
                     Choice::PluginMarket => out.push(Invocation::plugin_market()),
                     Choice::Close => {}
                 }
@@ -1448,6 +1485,7 @@ impl Workspace {
                 out.extend(notice.inner);
             }
         }
+        #[cfg(feature = "upstream-performance-level")]
         out.extend(self.show_first_level(ui.ctx()));
         self.show_ae_import(ui.ctx(), resources);
         // Over Preferences when a button there opened it: drawn first, it
@@ -1536,6 +1574,7 @@ impl Workspace {
             }
             return None;
         }
+        #[cfg(feature = "upstream-performance-level")]
         if inv.id == super::performance::LOWER {
             let mut prefs = (*self.prefs.current()).clone();
             super::performance::lower(&mut prefs);

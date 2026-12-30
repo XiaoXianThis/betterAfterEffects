@@ -859,9 +859,15 @@ const ZH: &[(&str, &str)] = &[
         "{plugin} took {detail} of memory and was stopped before the computer ran out: try smaller settings.",
         "{plugin} 占了 {detail} 内存，为了不拖垮电脑已被结束。请把参数改小再试。",
     ),
+    #[cfg(feature = "upstream-market")]
     (
         "“{detail}” takes too long on this graphics card and could hang the computer. Its plug-in was switched off: Window > Plug-in Market > Installed.",
         "“{detail}”在这块显卡上太慢，可能卡住电脑，它的插件已停用。在“窗口 > 插件市场 > 已安装”里能看到。",
+    ),
+    #[cfg(not(feature = "upstream-market"))]
+    (
+        "“{detail}” takes too long on this graphics card and could hang the computer. Its plug-in was switched off.",
+        "“{detail}”在这块显卡上太慢，可能卡住电脑，它的插件已停用。",
     ),
     ("Save Anyway", "仍然保存"),
 ];
@@ -874,9 +880,12 @@ pub fn register_tables() {
     i18n::register(bae_render::ZH);
     bae_host::register_words();
     i18n::register(crate::collab::ZH);
+    #[cfg(feature = "upstream-updater")]
     i18n::register(crate::updates::ZH);
     i18n::register(crate::ui::about::ZH);
+    #[cfg(any(feature = "upstream-updater", feature = "upstream-about-promo"))]
     i18n::register(crate::ui::downloads::ZH);
+    #[cfg(feature = "upstream-updater")]
     bae_update::register_words();
     i18n::register(bae_ui_collab::ZH);
 }
@@ -938,6 +947,7 @@ mod tests {
     fn file_menu_and_dialog_strings_have_chinese() {
         register_tables();
         // (Its module brings them to the program.)
+        #[cfg(feature = "upstream-market")]
         bae_ui_market::register_words();
         let mut strings: Vec<String> = crate::shell::file_menu_titles();
         strings.extend(

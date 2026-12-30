@@ -13,6 +13,11 @@ autobins = false
 
 [features]
 profile-sync = ["bae-shell/profile-sync"]
+upstream-updater = ["bae-shell/upstream-updater"]
+upstream-market = ["bae-shell/upstream-market"]
+upstream-performance-level = ["bae-shell/upstream-performance-level"]
+upstream-about-promo = ["bae-shell/upstream-about-promo"]
+upstream-full = ["bae-shell/upstream-full"]
 
 [[bin]]
 name = "bae"
