@@ -112,9 +112,14 @@ pub struct Frame {
     /// Stacked: whether every panel is collapsed.
     #[serde(default)]
     pub collapsed: bool,
-    /// Stacked: content height of the expanded panel; `None` fills the frame.
+    /// Stacked: legacy single content height kept for backwards-compatible
+    /// workspace deserialization. Flexible expanded panels always fill the
+    /// remaining height of the stack.
     #[serde(default)]
     pub stack_height: Option<f32>,
+    /// Stacked: user-dragged heights for non-last expanded flexible panels.
+    #[serde(default)]
+    pub stack_heights: std::collections::BTreeMap<PanelId, f32>,
     #[serde(default)]
     pub small_tabs: bool,
     /// Expanded panels when Solo Panels in Stack is off.
@@ -138,6 +143,7 @@ impl Frame {
             stacked: false,
             collapsed: false,
             stack_height: None,
+            stack_heights: std::collections::BTreeMap::new(),
             small_tabs: false,
             expanded_panels: None,
         }
@@ -223,6 +229,7 @@ impl Frame {
 
     fn remove_tab(&mut self, i: usize) {
         let removed = self.tabs.remove(i);
+        self.stack_heights.remove(&removed);
         if let Some(open) = &mut self.expanded_panels {
             open.retain(|p| p != &removed);
             self.collapsed = open.is_empty();
@@ -803,7 +810,7 @@ enum Action {
     ToggleSmallTabs(FrameId),
     ToggleSolo(FrameId),
     Collapse(FrameId, usize),
-    StackHeight(FrameId, f32),
+    StackPanelHeight(FrameId, PanelId, f32),
     Drop(Dragged, Landing),
     CloseWindow(u32),
 }
@@ -2138,19 +2145,25 @@ impl Dock {
         let compact = if frame.small_tabs { 4.0 } else { 0.0 };
         let closed_h = metrics::STACK_HEADER_H - compact;
         let open_h = metrics::TAB_BAR_H - compact;
-        let headers_h =
-            n as f32 * (closed_h + geom::STACK_SEP) + (open_h - closed_h) * expanded as f32;
+        let sep_count = n.saturating_sub(1);
+        let headers_h = closed_h * (n - expanded) as f32
+            + open_h * expanded as f32
+            + sep_count as f32 * geom::STACK_SEP;
         let free = (rect.height() - headers_h).max(0.0);
         // Panels that fit their contents take what they used last frame; the
-        // other expanded panels share the rest (AE: Properties, then Effects &
-        // Presets down to the bottom).
+        // other expanded panels fill the rest down to the bottom of the frame
+        // (AE: Properties / Align fit their contents, Effects & Presets fills
+        // to the bottom).
         let fits: Vec<Option<f32>> = (0..n)
             .map(|i| {
                 (frame.expanded(i) && host.tab(&frame.tabs[i]).fit_height)
                     .then(|| fitted_height(ui.ctx(), self.id, &frame.tabs[i]).unwrap_or(0.0))
             })
             .collect();
-        let flexible = expanded - fits.iter().flatten().count();
+        let flex_indices: Vec<usize> = (0..n)
+            .filter(|&i| frame.expanded(i) && fits[i].is_none())
+            .collect();
+        let flexible = flex_indices.len();
         let reserve = if flexible > 0 {
             120.0 * flexible as f32
         } else {
@@ -2158,14 +2171,39 @@ impl Dock {
         };
         let fit_room = (free - reserve).max(free * 0.5);
         let fit_total: f32 = fits.iter().flatten().sum();
-        let fit_scale = if fit_total > fit_room {
+        let fit_scale = if fit_total > fit_room && fit_total > 0.0 {
             fit_room / fit_total
         } else {
             1.0
         };
-        let fit_used: f32 = fits.iter().flatten().map(|h| h * fit_scale).sum();
-        let share = (free - fit_used).max(0.0) / flexible.max(1) as f32;
-        let content_h = frame.stack_height.map_or(share, |h| h.min(share));
+        let fit_used: f32 = fits.iter().flatten().map(|h| (h * fit_scale).floor()).sum();
+        let rem = (free - fit_used).max(0.0);
+        let mut flex_heights = vec![0.0_f32; n];
+        let min_flex = if flexible > 0 {
+            40.0_f32.min(rem / flexible as f32)
+        } else {
+            0.0
+        };
+        if flexible > 0 {
+            let default_share = rem / flexible as f32;
+            let mut left = rem;
+            for (k, &idx) in flex_indices.iter().enumerate() {
+                let h = if k + 1 == flexible {
+                    left.max(0.0)
+                } else {
+                    let after = (flexible - 1 - k) as f32;
+                    let max_here = (left - min_flex * after).max(min_flex);
+                    let desired = frame
+                        .stack_heights
+                        .get(&frame.tabs[idx])
+                        .copied()
+                        .unwrap_or(default_share);
+                    desired.clamp(min_flex, max_here)
+                };
+                flex_heights[idx] = h;
+                left = (left - h).max(0.0);
+            }
+        }
         let sep_stroke_rect = |y: f32| {
             Rect::from_min_max(
                 pos2(rect.left(), y),
@@ -2182,7 +2220,7 @@ impl Dock {
             self.stack_header(ui, header, frame, i, &info, host);
             y += h;
             if is_open {
-                let own_h = fits[i].map_or(content_h, |h| (h * fit_scale).floor());
+                let own_h = fits[i].map_or(flex_heights[i], |h| (h * fit_scale).floor());
                 let content = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), own_h));
                 if fits[i].is_some() {
                     // Measure the contents with all the room they could get,
@@ -2197,27 +2235,38 @@ impl Dock {
                 } else {
                     panel_contents(ui, content, panel, host);
                 }
-                let content_h = own_h;
-                y += content_h;
-                // Drag the line under an expanded panel to change its height.
-                let handle = sep_stroke_rect(y).expand2(vec2(0.0, 2.0));
-                let hr = ui
-                    .interact(handle, id.with("stack-resize"), Sense::drag())
-                    .labeled(
-                        egui::WidgetType::ResizeHandle,
-                        &crate::a11y::context(&[tr("Resize Panels"), tr(info.spoken())]),
-                    );
-                if hr.hovered() || hr.dragged() {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                y += own_h;
+                // Drag the line between two expanded flexible panels to trade height
+                // between them while keeping the stack filled to the bottom.
+                if let Some(pos) = flex_indices.iter().position(|&idx| idx == i)
+                    && pos + 1 < flexible
+                {
+                    let next_idx = flex_indices[pos + 1];
+                    let max_h = (own_h + flex_heights[next_idx] - min_flex).max(min_flex);
+                    let handle = sep_stroke_rect(y).expand2(vec2(0.0, 2.0));
+                    let hr = ui
+                        .interact(handle, id.with("stack-resize"), Sense::drag())
+                        .labeled(
+                            egui::WidgetType::ResizeHandle,
+                            &crate::a11y::context(&[tr("Resize Panels"), tr(info.spoken())]),
+                        );
+                    if hr.hovered() || hr.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                    }
+                    if hr.dragged() {
+                        let h = (own_h + hr.drag_delta().y).clamp(min_flex, max_h);
+                        self.actions
+                            .push(Action::StackPanelHeight(frame.id, panel.clone(), h));
+                    }
                 }
-                if hr.dragged() {
-                    let h = (content_h + hr.drag_delta().y).clamp(20.0_f32.min(share), share);
-                    self.actions.push(Action::StackHeight(frame.id, h));
+                if i + 1 < n || fits[i].is_some() {
+                    ui.painter()
+                        .rect_filled(sep_stroke_rect(y), 0.0, color::APP_BG);
+                    if i + 1 < n {
+                        y += geom::STACK_SEP;
+                    }
                 }
-                ui.painter()
-                    .rect_filled(sep_stroke_rect(y), 0.0, color::APP_BG);
-                y += geom::STACK_SEP / 2.0;
-            } else {
+            } else if i + 1 < n {
                 ui.painter()
                     .rect_filled(sep_stroke_rect(y), 0.0, color::APP_BG);
                 y += geom::STACK_SEP;
@@ -2977,9 +3026,9 @@ impl Dock {
                         fr.collapse(i);
                     }
                 }
-                Action::StackHeight(f, h) => {
+                Action::StackPanelHeight(f, panel, h) => {
                     if let Some(fr) = self.frame_mut(f) {
-                        fr.stack_height = Some(h);
+                        fr.stack_heights.insert(panel, h);
                     }
                 }
                 Action::Drop(_, Landing::Document(panel, key, to)) => {
@@ -4241,6 +4290,69 @@ mod stack_menu_tests {
         assert!(!frame.expanded(0) && frame.expanded(2));
         frame.collapse(2);
         assert!((0..3).all(|i| !frame.expanded(i)));
+    }
+
+    #[test]
+    fn stacked_flexible_panels_fill_bottom_even_with_legacy_stack_height() {
+        struct FitHost;
+        impl PanelHost for FitHost {
+            fn tab(&mut self, panel: &PanelId) -> TabInfo {
+                let info = TabInfo::new(panel.as_str());
+                if matches!(panel.as_str(), "properties" | "align") {
+                    info.fit_height()
+                } else {
+                    info
+                }
+            }
+            fn ui(&mut self, ui: &mut Ui, panel: &PanelId) {
+                match panel.as_str() {
+                    "properties" => ui.add_space(19.0),
+                    "align" => ui.add_space(120.0),
+                    _ => {
+                        ui.label(panel.as_str());
+                    }
+                }
+            }
+        }
+
+        let ctx = crate::testing::ctx_with_fonts();
+        let mut frame = Frame::new(&["properties", "align", "audio", "effects"])
+            .stacked(Some(89.7))
+            .multi(&["properties", "align", "effects"]);
+        frame.active = 3;
+        let mut dock = Dock::new(Node::frame(frame));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 900.0));
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+                dock.show(&mut child, &mut FitHost);
+            });
+            out.textures_delta.clear();
+        }
+        let areas = panel_areas(&ctx);
+        let props = areas
+            .iter()
+            .find(|a| a.panel.as_str() == "properties")
+            .unwrap();
+        let align = areas.iter().find(|a| a.panel.as_str() == "align").unwrap();
+        let effects = areas
+            .iter()
+            .find(|a| a.panel.as_str() == "effects")
+            .unwrap();
+        assert!((props.rect.height() - 19.0).abs() <= 1.0, "{props:?}");
+        assert!((align.rect.height() - 120.0).abs() <= 1.0, "{align:?}");
+        assert!(
+            (effects.rect.bottom() - screen.bottom()).abs() <= 1.0,
+            "effects should fill to the bottom of the stack: {effects:?} vs {screen:?}"
+        );
+        assert!(
+            effects.rect.height() > 500.0,
+            "effects should use remaining space instead of legacy stack_height: {effects:?}"
+        );
     }
 }
 

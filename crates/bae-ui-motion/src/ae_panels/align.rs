@@ -176,6 +176,10 @@ enum Op {
 }
 
 impl Panel for AlignPanel {
+    fn tab(&self, _cx: &PanelContext<'_>) -> bae_ui::TabInfo {
+        bae_ui::TabInfo::new(tr("Align")).fit_height()
+    }
+
     fn ui(&mut self, ui: &mut Ui, cx: &mut PanelContext<'_>) {
         let session = common::session(cx.resources);
         let info = common::active_comp(cx.stage, &session);
@@ -264,6 +268,7 @@ impl Panel for AlignPanel {
                 }
             });
         });
+        ui.add_space(6.0);
         if let (Some(op), Some(info)) = (op, info) {
             let time = session.lock().time(&info.path);
             let Ok(comp) = self
@@ -361,7 +366,7 @@ fn combo(ui: &mut Ui, current: &str, width: f32) -> egui::Response {
     );
     icons::paint(
         p,
-        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(14.0, 14.0)),
+        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0)),
         Icon::ChevronDown,
         ink,
     );

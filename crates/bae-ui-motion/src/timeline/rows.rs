@@ -17,12 +17,15 @@ fn before_values(p: &egui::Painter, cols: &Cols, rect: Rect) -> egui::Painter {
     widgets::in_column(p, column)
 }
 
-/// Where a row `depth` groups deep starts, no farther in than leaves its stopwatch or arrow and
-/// an ellipsis room before the values.
-fn indent(cols: &Cols, depth: usize) -> f32 {
-    let name = cols.x(Column::Name);
-    let most = (values_x(cols) - 32.0).max(name);
-    (name + depth as f32 * 14.0).min(most)
+/// Horizontal step per nesting level in the timeline outline (AE 26).
+const TREE_INDENT_STEP: f32 = 19.0;
+
+/// Center x of the disclosure twirl for a child row at `depth`, anchored to the
+/// layer's own twirl and clamped so it never collides with the values area.
+fn tree_twirl_x(l: f32, cols: &Cols, depth: usize) -> f32 {
+    let base = l + cols.right(Column::Av) + 7.0;
+    let most = (l + values_x(cols) - 32.0).max(base);
+    (base + depth as f32 * TREE_INDENT_STEP).min(most)
 }
 
 /// Formats a per-layer Render Time cell without rounding non-zero sub-10µs
@@ -38,6 +41,54 @@ fn format_layer_render_time(d: std::time::Duration) -> String {
     } else {
         format!("{ms:.2} {unit}")
     }
+}
+
+/// Smooth AE 2026 Composition Profiler heat color: cool teal-cyan for fast
+/// layers → soft green → warm olive yellow-green → ochre-gold → warm coral.
+fn render_time_heat_color(t: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (0.00, [0x4c, 0xc7, 0xa2]),
+        (0.25, [0x7e, 0xcd, 0x80]),
+        (0.50, [0xb5, 0xc5, 0x72]),
+        (0.80, [0xc9, 0xad, 0x63]),
+        (1.00, [0xd9, 0x82, 0x5b]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+            let lerp =
+                |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * f).round() as u8;
+            return Color32::from_rgb(lerp(c0[0], c1[0]), lerp(c0[1], c1[1]), lerp(c0[2], c1[2]));
+        }
+    }
+    let last = STOPS[STOPS.len() - 1].1;
+    Color32::from_rgb(last[0], last[1], last[2])
+}
+
+/// Computes the horizontal bar ratio (`0.0..=1.0`, relative to the slowest
+/// layer in the composition) and AE 2026 heat color for a layer's Render Time
+/// cell.
+fn render_time_bar(
+    elapsed: std::time::Duration,
+    max_layer_time: std::time::Duration,
+    frame_budget: std::time::Duration,
+) -> Option<(f32, Color32)> {
+    let max_s = max_layer_time.as_secs_f64();
+    let elapsed_s = elapsed.as_secs_f64();
+    if elapsed.is_zero() || max_s <= 0.0 {
+        return None;
+    }
+    let ratio = (elapsed_s / max_s).clamp(0.0, 1.0) as f32;
+    let budget_share = if frame_budget.is_zero() {
+        0.0
+    } else {
+        (elapsed_s / frame_budget.as_secs_f64()) as f32
+    };
+    let heat = (ratio.powf(0.6) * 0.82).min(0.82) + (budget_share / 1.5).clamp(0.0, 1.0) * 0.18;
+    Some((ratio, render_time_heat_color(heat)))
 }
 
 /// AE's name of a layer switch, for screen readers.
@@ -96,7 +147,7 @@ impl TimelinePanel {
     pub(super) fn row_ui(
         &mut self,
         ui: &mut Ui,
-        graph_ui: &mut Ui,
+        graph_ui: &Ui,
         cx: &mut PanelContext<'_>,
         session: &SharedSession,
         info: &CompInfo,
@@ -109,6 +160,7 @@ impl TimelinePanel {
         layers: &super::TimelineLayers,
         unavailable: &crate::footage_status::Items,
         parent_items: &[&str],
+        max_layer_render_time: std::time::Duration,
         key_rects: &mut Vec<(Rect, KeyRef)>,
     ) {
         let stage = cx.stage;
@@ -225,11 +277,11 @@ impl TimelinePanel {
                 }
                 let p = ui.painter();
                 if cols.visible(Column::Label) {
-                    // AE 26: a 12 pt swatch.
+                    // AE 26: a 13 pt swatch centered in the 20 pt row.
                     icons::swatch(
                         p,
                         pos2(l + cols.x(Column::Label) + 10.0, cy),
-                        12.0,
+                        13.0,
                         theme::label_color(label_of(stage, layer)),
                     );
                 }
@@ -738,20 +790,61 @@ impl TimelinePanel {
                         }
                         Some(r)
                     } else {
+                        ui.interact(cell, rid("render_time_empty"), Sense::hover())
+                            .on_hover_text(tr(
+                                "Not rendered on this frame (hidden, audio-only, out of range, or < 0.01 ms eval).",
+                            ));
                         None
                     };
-                    widgets::clipped_text(
-                        ui.painter(),
-                        pos2(l + cols.x(Column::RenderTime) + 3.0, cy),
+                    let hovered = rt_resp.as_ref().is_some_and(egui::Response::hovered);
+                    let bar_info = elapsed.and_then(|e| {
+                        let frame_budget = std::time::Duration::from_secs_f64(
+                            1.0 / info.frame_rate.as_f64().max(1.0),
+                        );
+                        render_time_bar(e, max_layer_render_time, frame_budget)
+                    });
+                    // AE 2026 layout: right-aligned colored render time on the
+                    // left, solid rounded horizontal bar on the right.
+                    let show_bar = cell.width() >= 68.0;
+                    let text_right = if show_bar {
+                        let text_w = (cell.width() * 0.46).clamp(44.0, 56.0);
+                        cell.left() + 4.0 + text_w
+                    } else {
+                        cell.right() - 4.0
+                    };
+                    let text_color = if hovered {
+                        color::TEXT_STRONG
+                    } else if let Some((_, heat)) = bar_info {
+                        heat
+                    } else if elapsed.is_some() {
+                        color::TEXT
+                    } else {
+                        color::TEXT_DIM
+                    };
+                    let text_clip = Rect::from_min_max(
+                        pos2(cell.left() + 2.0, cell.top()),
+                        pos2(text_right, cell.bottom()),
+                    );
+                    ui.painter().with_clip_rect(text_clip).text(
+                        pos2(text_right, cy),
+                        Align2::RIGHT_CENTER,
                         &text,
                         theme::small(),
-                        if rt_resp.as_ref().is_some_and(egui::Response::hovered) {
-                            color::TEXT_STRONG
-                        } else {
-                            color::TEXT
-                        },
-                        cols.width(Column::RenderTime) - 6.0,
+                        text_color,
                     );
+                    if show_bar && let Some((ratio, heat)) = bar_info {
+                        let bar_left = text_right + 6.0;
+                        let bar_max_w = (cell.right() - 6.0 - bar_left).max(0.0);
+                        let bar_h = (cell.height() - 6.0).max(4.0);
+                        if bar_max_w >= 2.0 {
+                            let bar_w = (bar_max_w * ratio).max(1.5).min(bar_max_w);
+                            let bar = Rect::from_min_size(
+                                pos2(bar_left, cy - bar_h * 0.5),
+                                vec2(bar_w, bar_h),
+                            );
+                            ui.painter().rect_filled(bar, 1.5, heat);
+                        }
+                    }
                     if let (Some(elapsed), Some(resp)) = (elapsed, rt_resp.as_ref()) {
                         let layer_name = query::display_name_of(stage, layer);
                         timing_popover::show_layer_breakdown(
@@ -801,15 +894,14 @@ impl TimelinePanel {
                     pos2(graph.left(), top),
                     vec2(graph.width(), WAVEFORM_ROWS as f32 * ROW_H),
                 );
-                ui.painter().text(
-                    pos2(
-                        l + cols.x(Column::Name) + row.depth as f32 * 14.0 + 12.0,
-                        area.center().y,
-                    ),
-                    Align2::LEFT_CENTER,
+                let label_x = tree_twirl_x(l, cols, row.depth) + 15.0;
+                widgets::clipped_text(
+                    ui.painter(),
+                    pos2(label_x, area.center().y),
                     tr("Waveform"),
                     theme::body(),
                     color::TEXT,
+                    (l + cols.x(Column::Switches) - label_x - 4.0).max(0.0),
                 );
                 // (On the time graph's side: what `ui` paints ends before it.)
                 self.waveforms.draw(
@@ -862,8 +954,9 @@ impl TimelinePanel {
                     #[cfg(test)]
                     self.last_summary.push((id.clone(), times.to_vec()));
                 }
-                let x = l + indent(cols, row.depth);
-                let tw = Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0));
+                let twirl_x = tree_twirl_x(l, cols, row.depth);
+                let mut label_x = twirl_x + 15.0;
+                let tw = Rect::from_center_size(pos2(twirl_x, cy), vec2(12.0, 12.0));
                 icons::paint(
                     &before_values(ui.painter(), cols, rect),
                     tw,
@@ -874,18 +967,17 @@ impl TimelinePanel {
                     },
                     color::ICON,
                 );
-                let mut name_x = x + 12.0;
                 if let Some(mask) = &mask {
                     let row = mask_row::MaskRow {
                         mask,
                         layer,
                         title: &bae_ui::a11y::context(&[&layer_ctx, tr(label)]),
                         rect,
-                        color_x: x + 14.0,
+                        color_x: twirl_x + 9.0,
                         base,
                     };
                     self.mask_controls(ui, cx, session, cols, &row, now);
-                    name_x += mask_row::COLOR_W;
+                    label_x += mask_row::COLOR_W;
                 }
                 // AE: only the arrow expands; the name selects the row (Shift or
                 // Cmd/Ctrl adds), for Copy, Paste, Duplicate and Delete.
@@ -918,11 +1010,19 @@ impl TimelinePanel {
                 let selected = session.lock().selected_groups.contains(id);
                 let effect = crate::session::group_prim(id)
                     .filter(|p| bae_motion::effect::layer_of_effect(p).is_some());
+                let name_left = if mask.is_some() {
+                    label_x - 2.0
+                } else {
+                    twirl_x + 8.0
+                };
                 let name = ui
                     .interact(
                         Rect::from_min_max(
-                            pos2(name_x, rect.top()),
-                            pos2(l + cols.x(Column::Switches), rect.bottom()),
+                            pos2(name_left, rect.top()),
+                            pos2(
+                                (l + cols.x(Column::Switches)).max(name_left + 4.0),
+                                rect.bottom(),
+                            ),
                         ),
                         rid("group_name"),
                         // Effect rows drag (reorder, copy onto another layer);
@@ -936,7 +1036,7 @@ impl TimelinePanel {
                     );
                 #[cfg(test)]
                 self.last_groups
-                    .push((id.clone(), tw.center(), pos2(name_x + 18.0, cy)));
+                    .push((id.clone(), tw.center(), pos2(label_x + 16.0, cy)));
                 if let Some(effect) = &effect {
                     let drag = crate::effects::EffectDrag::existing(stage, session, effect);
                     let count = match &drag {
@@ -1080,8 +1180,11 @@ impl TimelinePanel {
                 }
                 if self.rename_group.as_ref().is_some_and(|(g, _)| g == id) {
                     let field = Rect::from_min_max(
-                        pos2(name_x, rect.top() + 1.0),
-                        pos2(l + cols.x(Column::Switches) - 2.0, rect.bottom() - 1.0),
+                        pos2(name_left, rect.top() + 1.0),
+                        pos2(
+                            (l + cols.x(Column::Switches) - 2.0).max(name_left + 14.0),
+                            rect.bottom() - 1.0,
+                        ),
                     );
                     let mut done = None;
                     if let Some((_, buf)) = &mut self.rename_group {
@@ -1099,7 +1202,7 @@ impl TimelinePanel {
                         self.rename_group = None;
                     }
                 } else {
-                    let at = pos2(name_x + 2.0, cy);
+                    let at = pos2(label_x, cy);
                     let room = l + values_x(cols) - at.x;
                     let (font, ink) = (theme::body(), color::TEXT);
                     let p = before_values(ui.painter(), cols, rect);
@@ -1321,14 +1424,16 @@ impl TimelinePanel {
                 None => {}
             }
         }
-        // Stopwatch + name; with keyframes the Graph Editor Set switch between
-        // them needs its room as well.
-        let mut x = indent(cols, row.depth);
+        // Stopwatch + name: reserve one indent step on the left for the
+        // expression disclosure arrow, and place the Graph Editor Set switch
+        // between stopwatch and name when animated so icons never collide.
+        let slot_x = tree_twirl_x(l, cols, row.depth);
+        let mut sw_x = slot_x + TREE_INDENT_STEP;
         if animated {
-            x = x.min((values_x(cols) - 46.0).max(cols.x(Column::Name)));
+            sw_x = sw_x.min((l + values_x(cols) - 40.0).max(l + cols.x(Column::Name) + 6.0));
         }
-        let x = l + x;
-        let sw = Rect::from_center_size(pos2(x + 6.0, cy), vec2(16.0, 16.0));
+        let x = sw_x - 6.0;
+        let sw = Rect::from_center_size(pos2(sw_x, cy), vec2(16.0, 16.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sw).id_salt(id.with("sw")));
         // Another Project item in this pre-comp layer only.
         let media = bae_model::essential::media_property(stage, path, attr);
@@ -1443,7 +1548,7 @@ impl TimelinePanel {
                 }
             }
         }
-        let name_x = x + if animated { 32.0 } else { 18.0 };
+        let name_x = x + if animated { 32.0 } else { 19.0 };
         // The values keep their place, the name gives way to them (AE).
         let marks = crate::origin::Marks::of(cx, path, attr);
         let name_text = widgets::clipped_name(
@@ -1892,7 +1997,7 @@ impl TimelinePanel {
     pub(super) fn expression_row(
         &mut self,
         ui: &Ui,
-        graph_ui: &mut Ui,
+        graph_ui: &Ui,
         cx: &mut PanelContext<'_>,
         session: &SharedSession,
         cols: &Cols,
@@ -1903,8 +2008,8 @@ impl TimelinePanel {
         depth: usize,
         layer: &PrimPath,
         layer_ctx: &str,
-        (line, lines): (usize, usize),
-        last_visible: bool,
+        (line, _lines): (usize, usize),
+        _last_visible: bool,
     ) {
         let stage = cx.stage;
         let Some(expr) = query::attr_spec(stage, path, attr).and_then(|s| s.expression.clone())
@@ -1919,14 +2024,14 @@ impl TimelinePanel {
         let id = ui.id().with(("expr", path.as_str(), attr));
         let field_id = id.with("field");
         if line == 0 {
-            let x = l + indent(cols, depth);
+            let label_x = tree_twirl_x(l, cols, depth) + 17.0;
             widgets::clipped_text(
                 ui.painter(),
-                pos2(x + 4.0, cy),
+                pos2(label_x, cy),
                 &format!("{} {prop}", tr("Expression:")),
                 theme::body(),
                 color::TEXT,
-                (l + cols.x(Column::Switches) - x - 8.0).max(0.0),
+                (l + cols.x(Column::Switches) - label_x - 4.0).max(0.0),
             );
             // Switches column: Enable Expression (= / ≠), pick whip.
             let ix = l + cols.x(Column::Switches);
@@ -2039,96 +2144,168 @@ impl TimelinePanel {
                     ));
             }
         }
-        if line + 1 < lines && !last_visible {
-            return;
-        }
         let ui = graph_ui;
-        // The field, in the graph area over the rows of all the lines.
-        let top = rect.top() - line as f32 * ROW_H;
-        let mut field = Rect::from_min_max(
-            pos2(axis.left + 4.0, top),
-            pos2(rect.right() - 4.0, top + lines as f32 * ROW_H),
+        // Single-line compact expression preview in the graph area: clicking
+        // opens the floating Expression Editor popup window.
+        let field = Rect::from_min_max(
+            pos2(axis.left + 4.0, rect.top() + 1.0),
+            pos2(rect.right() - 4.0, rect.bottom() - 1.0),
         );
-        let mut buf = match &self.expr_edit {
-            Some((p, a, b, base)) if p == path && a == attr && *base == expr.source => b.clone(),
-            _ => expr.source.clone(),
+        let is_editing = self
+            .expr_popup
+            .as_ref()
+            .is_some_and(|p| p.path == *path && p.attr == attr);
+        let source = self
+            .expr_popup
+            .as_ref()
+            .filter(|p| p.path == *path && p.attr == attr)
+            .map_or(expr.source.as_str(), |p| p.draft.as_str());
+        let error = expr
+            .enabled
+            .then(|| {
+                crate::expr_menu::inline_error(ui, cx.resources, path, attr, source, &expr.source)
+            })
+            .flatten();
+        let (_, text_color, bg_color) = crate::common::expression_style(cx.resources);
+        let resp = ui
+            .interact(field, field_id.with("preview"), Sense::click())
+            .labeled(
+                egui::WidgetType::Button,
+                &bae_ui::a11y::context(&[&name, tr("Edit Expression")]),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        let stroke_color = if is_editing {
+            color::ACCENT
+        } else if hovered {
+            color::DIVIDER
+        } else {
+            color::FIELD_BORDER
         };
-        let mut editor_rows = lines;
-        if expr.enabled
-            && let Some(error) =
-                crate::expr_menu::inline_error(ui, cx.resources, path, attr, &buf, &expr.source)
-        {
-            let annotation =
-                Rect::from_min_max(pos2(field.left(), field.bottom() - ROW_H), field.max);
-            field.max.y = annotation.top();
-            editor_rows = editor_rows.saturating_sub(1).max(1);
-            crate::expr_menu::error_line(ui, annotation, &error);
-        }
-        // Just added: the field takes the focus with the whole text selected.
-        let focus = {
-            let mut s = session.lock();
-            match &s.focus_expression {
-                Some((p, a, _)) if p == path && a == attr => s.focus_expression.take().is_some(),
-                Some((.., at)) if at.elapsed() > std::time::Duration::from_secs(1) => {
-                    s.focus_expression = None;
-                    false
-                }
-                _ => false,
-            }
-        };
-        if focus {
-            let mut state =
-                egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(buf.chars().count()),
-                )));
-            state.store(ui.ctx(), field_id);
-            ui.memory_mut(|m| m.request_focus(field_id));
-        }
-        // Keypad Enter ends editing (Return adds a line), but for an open
-        // completion it writes that (AE).
-        let keypad = ui.memory(|m| m.has_focus(field_id))
-            && !crate::expr_menu::assist::has_list(ui, field_id)
-            && ui.input_mut(|i| bae_ui::keymap::consume_pad_enter(i, egui::Modifiers::NONE));
-        let shown = crate::expr_menu::assist::show(
-            ui,
-            cx.resources,
+        let p = ui.painter();
+        p.rect(
             field,
-            field_id,
-            &mut buf,
-            Some(editor_rows),
+            2.0,
+            bg_color,
+            Stroke::new(1.0, stroke_color),
+            egui::StrokeKind::Inside,
         );
-        let r = shown.response.response.labeled(
-            egui::WidgetType::TextEdit,
-            &bae_ui::a11y::context(&[&name, tr("Expression")]),
+
+        let mut right_edge = field.right() - 4.0;
+        let cy = field.center().y;
+        // Compact "Edit" affordance on the right edge.
+        let edit_label = tr("Edit");
+        let edit_galley = p.layout_no_wrap(
+            edit_label.to_owned(),
+            theme::small(),
+            if hovered || is_editing {
+                color::TEXT_STRONG
+            } else {
+                color::TEXT_DIM
+            },
         );
-        if r.has_focus() {
-            if let Some(c) = shown.cursor_range {
-                let (a, b): (usize, usize) = (c.primary.index.into(), c.secondary.index.into());
-                self.expr_caret = Some((
-                    path.clone(),
-                    attr.to_owned(),
-                    buf.clone(),
-                    a.min(b)..a.max(b),
-                ));
+        let edit_w = edit_galley.size().x + 8.0;
+        if right_edge - edit_w > field.left() + 40.0 {
+            let badge = Rect::from_min_max(
+                pos2(right_edge - edit_w, field.top() + 1.0),
+                pos2(right_edge, field.bottom() - 1.0),
+            );
+            p.rect_filled(
+                badge,
+                2.0,
+                if hovered || is_editing {
+                    color::BUTTON_ON
+                } else {
+                    color::ROW
+                },
+            );
+            p.galley(
+                pos2(badge.left() + 4.0, cy - edit_galley.size().y * 0.5),
+                edit_galley,
+                color::TEXT,
+            );
+            right_edge = badge.left() - 4.0;
+        }
+
+        // Line count badge when the expression spans multiple lines.
+        let line_count = source.bytes().filter(|b| *b == b'\n').count() + 1;
+        if line_count > 1 {
+            let count_text = tr("{n} lines").replace("{n}", &line_count.to_string());
+            let count_galley = p.layout_no_wrap(count_text, theme::small(), color::TEXT_DIM);
+            let count_w = count_galley.size().x + 6.0;
+            if right_edge - count_w > field.left() + 48.0 {
+                let badge = Rect::from_min_max(
+                    pos2(right_edge - count_w, field.top() + 1.0),
+                    pos2(right_edge, field.bottom() - 1.0),
+                );
+                p.rect_filled(badge, 2.0, color::PANEL);
+                p.galley(
+                    pos2(badge.left() + 3.0, cy - count_galley.size().y * 0.5),
+                    count_galley,
+                    color::TEXT_DIM,
+                );
+                right_edge = badge.left() - 6.0;
             }
-            self.expr_edit = Some((
-                path.clone(),
-                attr.to_owned(),
-                buf.clone(),
-                expr.source.clone(),
-            ));
         }
-        if keypad {
-            r.surrender_focus();
+
+        // Inline one-line diagnostic preview on the right when enabled in preferences.
+        if let Some(msg) = &error {
+            let summary = msg.lines().next().unwrap_or(msg);
+            let err_max = ((right_edge - field.left()) * 0.45).min(260.0);
+            if err_max >= 48.0 {
+                let err_galley = p.layout_no_wrap(
+                    summary.to_owned(),
+                    theme::small(),
+                    crate::viewer::errors::YELLOW,
+                );
+                let err_w = err_galley.size().x.min(err_max);
+                let err_x = right_edge - err_w;
+                widgets::clipped_text(
+                    p,
+                    pos2(err_x, cy),
+                    summary,
+                    theme::small(),
+                    crate::viewer::errors::YELLOW,
+                    err_w,
+                );
+                right_edge = err_x - 8.0;
+            }
         }
-        if r.lost_focus() || keypad {
-            self.expr_edit = None;
-            self.expr_caret = None;
-            crate::expr_menu::finish_edit(ui, cx, path, attr, &expr, buf);
+
+        // Monospace single-line summary of the expression source.
+        let preview_text: String = if line_count <= 1 {
+            source.to_owned()
+        } else {
+            source
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ↵ ")
+        };
+        let max_text_w = (right_edge - (field.left() + 6.0)).max(0.0);
+        if max_text_w > 4.0 {
+            let fg = if expr.enabled {
+                text_color
+            } else {
+                color::TEXT_DIM
+            };
+            widgets::clipped_text(
+                p,
+                pos2(field.left() + 6.0, cy),
+                &preview_text,
+                egui::FontId::monospace(11.0),
+                fg,
+                max_text_w,
+            );
+        }
+
+        let clicked = resp.clicked();
+        if let Some(msg) = error {
+            resp.on_hover_text(msg);
+        }
+        if clicked {
+            self.open_expr_popup(cx, path, attr, &expr, false);
         }
     }
 
@@ -2452,5 +2629,36 @@ mod layer_render_time_tests {
             format_layer_render_time(std::time::Duration::from_micros(1250)),
             format!("1.25 {unit}")
         );
+    }
+
+    #[test]
+    fn render_time_bar_scales_relative_to_slowest_layer_and_colors_by_budget() {
+        let budget = std::time::Duration::from_secs_f64(1.0 / 60.0); // 16.67 ms
+        let max = std::time::Duration::from_micros(7280);
+        assert_eq!(
+            render_time_bar(std::time::Duration::ZERO, max, budget),
+            None
+        );
+        assert_eq!(
+            render_time_bar(
+                std::time::Duration::from_millis(1),
+                std::time::Duration::ZERO,
+                budget
+            ),
+            None
+        );
+
+        let (fast_ratio, fast_color) =
+            render_time_bar(std::time::Duration::from_micros(780), max, budget).unwrap();
+        let (mid_ratio, mid_color) =
+            render_time_bar(std::time::Duration::from_micros(2590), max, budget).unwrap();
+        let (max_ratio, max_color) = render_time_bar(max, max, budget).unwrap();
+
+        assert!((fast_ratio - (0.78 / 7.28)).abs() < 1e-3);
+        assert!((mid_ratio - (2.59 / 7.28)).abs() < 1e-3);
+        assert!((max_ratio - 1.0).abs() < 1e-5);
+        // Smooth AE 2026 heat ramp shifts from cool teal-green toward warm gold.
+        assert!(fast_color.r() < mid_color.r() && mid_color.r() < max_color.r());
+        assert!(fast_color.b() > max_color.b());
     }
 }

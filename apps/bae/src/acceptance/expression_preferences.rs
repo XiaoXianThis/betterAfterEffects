@@ -144,6 +144,8 @@ fn expression_gutter_and_guides_follow_preferences_in_the_timeline() {
         }),
     ));
     show_expressions(&mut h);
+    let preview = find_text(&h, "var x = 1; ↵ [x, x]").unwrap();
+    click_at(&mut h, preview.center());
     let numbers = egui::Color32::from_rgb(0xc7, 0x14, 0xad);
     let guides = egui::Color32::from_rgb(0x11, 0xa6, 0xb2);
     for on in [true, false] {
@@ -186,7 +188,7 @@ fn expression_syntax_and_brace_colors_reach_the_timeline_text() {
     prefs.set("scripting_expressions.expr_color_correct_braces", "#010203");
     h.state().prefs.set(prefs.clone()).unwrap();
     settle(&mut h);
-    let field = find_text(&h, source).unwrap();
+    let field = find_text(&h, "var 字 = 'x'; // ] ↵ value + [2,2]").unwrap();
     click_at(&mut h, field.center());
     key(&mut h, Modifiers::CTRL, Key::End);
     settle(&mut h);

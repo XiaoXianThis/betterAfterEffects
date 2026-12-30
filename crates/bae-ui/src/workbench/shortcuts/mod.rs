@@ -1488,7 +1488,7 @@ fn combo(
         );
         let chev = Rect::from_center_size(
             pos2(rect.right() - 12.0, rect.center().y),
-            egui::Vec2::splat(14.0),
+            egui::Vec2::splat(12.0),
         );
         icons::paint(p, chev, Icon::ChevronDown, fg);
     }

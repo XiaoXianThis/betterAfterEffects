@@ -57,21 +57,6 @@ fn layout(
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
-pub(crate) fn height(ui: &Ui, resources: &Resources, source: &str, width: f32) -> f32 {
-    let prefs = display_preferences(resources);
-    let (font, text, _) = crate::common::expression_style(resources);
-    let gutter = gutter_width(
-        ui,
-        source,
-        &font,
-        width,
-        prefs.bool("scripting_expressions.expr_show_line_numbers"),
-    );
-    layout(ui, source, &font, text, &prefs, width - gutter - 8.0, None)
-        .size()
-        .y
-}
-
 pub(super) fn show(
     ui: &mut Ui,
     resources: &Resources,

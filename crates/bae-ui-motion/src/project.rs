@@ -734,6 +734,13 @@ impl ProjectPanel {
                     let fit = (thumb.width() / size.x).min(thumb.height() / size.y);
                     let inside = Rect::from_center_size(thumb.center(), size * fit);
                     p.rect_filled(inside, 0.0, fill);
+                    // Subtle frame so black and dark-gray solids remain legible on dark panels.
+                    p.rect_stroke(
+                        inside,
+                        0.0,
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x46, 0x46, 0x46)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 // Not made yet, or there is none.
                 (None, _) => {
@@ -1525,7 +1532,7 @@ impl Panel for ProjectPanel {
                     x += 14.0;
                     let mut icon_rect = Rect::from_center_size(pos2(x + room / 2.0 - 1.0, rect.center().y), vec2(15.0, 15.0));
                     // AE: footage that cannot be shown has the colour-bars
-                    // icon and an italic name.
+                    // icon and an italic name; solids show their color swatch.
                     let unavailable = unavailable.get(&row.path);
                     if unavailable.is_some() {
                         crate::footage_status::paint_icon(p, icon_rect);

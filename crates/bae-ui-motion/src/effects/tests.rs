@@ -2305,7 +2305,8 @@ fn dragging_an_effect_ends_typing_in_the_search_field() {
         pressed,
         modifiers: Default::default(),
     };
-    let field = place(&fx, &mut panel, "Search");
+    fx.frame_with_input("effects", &mut panel, Vec::new());
+    let field = panel.last_search.expect("search field drawn").center();
     fx.frame_with_input(
         "effects",
         &mut panel,

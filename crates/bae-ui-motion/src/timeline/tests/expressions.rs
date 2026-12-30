@@ -46,10 +46,11 @@ fn expressions_add_pick_whip_switch_and_multiline_edit() {
         expr(&h),
         Some(("temp = transform.rotation;\n[temp, temp]".into(), true))
     );
-    // Two lines: the expression takes two rows, Rotation moves down one.
+    // Two lines: the timeline expression row stays compact (1 row tall) while
+    // editing happens in the popup window.
     h.frame(&mut tl, Vec::new(), Modifiers::NONE);
     let rot2 = bar_key(&tl, &h.key(ROT, 1.0));
-    assert!(rot2.y > rot.y + 10.0, "{rot:?} {rot2:?}");
+    assert!((rot2.y - rot.y).abs() <= 1.0, "{rot:?} {rot2:?}");
     let mut prefs = bae_prefs::Preferences::default();
     prefs.set(
         "scripting_expressions.write_expression_pick_whip_in_plain_english",
@@ -148,26 +149,29 @@ fn typing_and_accepting_an_expression_completion_edits_the_draft() {
         ],
         Modifiers::NONE,
     );
-    assert_eq!(tl.expr_edit.as_ref().map(|e| e.2.as_str()), Some("wig"));
+    assert_eq!(
+        tl.expr_popup.as_ref().map(|e| e.draft.as_str()),
+        Some("wig")
+    );
     h.frame(&mut tl, vec![press(egui::Key::Tab)], Modifiers::NONE);
     assert_eq!(
-        tl.expr_edit.as_ref().map(|e| e.2.as_str()),
+        tl.expr_popup.as_ref().map(|e| e.draft.as_str()),
         Some("wiggle()")
     );
     h.frame(&mut tl, vec![Event::Text("2, 10".into())], Modifiers::NONE);
     assert_eq!(
-        tl.expr_edit.as_ref().map(|e| e.2.as_str()),
+        tl.expr_popup.as_ref().map(|e| e.draft.as_str()),
         Some("wiggle(2, 10)")
     );
-    // The first Escape dismisses the signature, the second cancels the draft.
+    // The first Escape dismisses the signature, the second cancels the draft and closes the popup.
     let r = h.frame(&mut tl, vec![press(egui::Key::Escape)], Modifiers::NONE);
     assert!(r.invocations.is_empty());
     assert_eq!(
-        tl.expr_edit.as_ref().map(|e| e.2.as_str()),
+        tl.expr_popup.as_ref().map(|e| e.draft.as_str()),
         Some("wiggle(2, 10)")
     );
     let r = h.frame(&mut tl, vec![press(egui::Key::Escape)], Modifiers::NONE);
-    assert!(tl.expr_edit.is_none());
+    assert!(tl.expr_popup.is_none());
     assert!(r.invocations.is_empty());
     assert_eq!(
         query::attr_spec(&h.stage, &layer, POS)
@@ -204,7 +208,7 @@ fn the_completion_of_an_expression_needs_no_mouse() {
         repeat: false,
         modifiers: cmd(),
     };
-    let draft = |tl: &TimelinePanel| tl.expr_edit.as_ref().unwrap().2.clone();
+    let draft = |tl: &TimelinePanel| tl.expr_popup.as_ref().unwrap().draft.clone();
     // Each step a frame of its own, as a hand is slower than a frame.
     let mut write = |tl: &mut TimelinePanel, steps: Vec<Event>| {
         h.frame(tl, vec![all()], Modifiers::NONE);

@@ -1343,6 +1343,26 @@ fn dropdown_field(ui: &mut Ui, width: f32, text: &str, label: &str) -> Response 
 
 /// Search field with the magnifier-and-chevron glyph on the left.
 pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
+    search_field_inner(ui, None, text, width)
+}
+
+/// Like [`search_field`], with a stable explicit [`egui::Id`] so focus survives
+/// container layout changes (e.g. a panel beginning to scroll).
+pub fn search_field_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    width: f32,
+) -> Response {
+    search_field_inner(ui, Some(id), text, width)
+}
+
+fn search_field_inner(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    text: &mut String,
+    width: f32,
+) -> Response {
     let height = 20.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter();
@@ -1369,14 +1389,16 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
     icons::paint(p, chev, Icon::ChevronDown, color::ICON);
     let inner = Rect::from_min_max(pos2(rect.left() + 27.0, rect.top()), rect.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    let resp = child.add(
-        TextEdit::singleline(text)
-            .frame(egui::Frame::NONE)
-            .desired_width(inner.width() - 6.0)
-            .vertical_align(egui::Align::Center)
-            .min_size(vec2(0.0, height))
-            .text_color(color::TEXT_STRONG),
-    );
+    let mut edit = TextEdit::singleline(text)
+        .frame(egui::Frame::NONE)
+        .desired_width(inner.width() - 6.0)
+        .vertical_align(egui::Align::Center)
+        .min_size(vec2(0.0, height))
+        .text_color(color::TEXT_STRONG);
+    if let Some(id) = id {
+        edit = edit.id(id);
+    }
+    let resp = child.add(edit);
     let value = text.clone();
     resp.labeled_value(egui::WidgetType::TextEdit, tr("Search"), &value)
 }

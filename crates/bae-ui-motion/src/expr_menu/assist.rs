@@ -218,8 +218,8 @@ fn is_at(place: Option<&(String, usize)>, text: &str, caret: usize) -> bool {
 }
 
 /// Whether the field shows a list: its Enter, the keypad's too, is for that.
-pub(crate) fn has_list(ui: &Ui, field: Id) -> bool {
-    ui.data(|d| d.get_temp::<State>(state_id(field)))
+pub(crate) fn has_list(ctx: &egui::Context, field: Id) -> bool {
+    ctx.data(|d| d.get_temp::<State>(state_id(field)))
         .is_some_and(|s| s.listed)
 }
 
@@ -508,8 +508,10 @@ pub(crate) fn show(
                                 .max_height(150.0)
                                 .show(ui, |ui| {
                                     for (i, &s) in hits.iter().enumerate() {
-                                        let option =
-                                            ui.selectable_label(i == state.selected, name_of(s));
+                                        let option = ui.selectable_label(
+                                            i == state.selected,
+                                            egui::RichText::new(name_of(s)).monospace(),
+                                        );
                                         if i == state.selected && previous_selection != i {
                                             option.scroll_to_me(None);
                                         }
