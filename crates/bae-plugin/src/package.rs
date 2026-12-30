@@ -183,25 +183,13 @@ impl Package {
             .iter()
             .flat_map(|n| n.libraries.values().map(String::as_str))
             .collect();
-        let market_media: Vec<&str> = if require_market_media {
-            Vec::new()
+        let referenced = if require_market_media {
+            manifest.referenced_files()
         } else {
-            manifest
-                .market
-                .iter()
-                .flat_map(|m| {
-                    m.cover
-                        .as_deref()
-                        .into_iter()
-                        .chain(m.screenshots.iter().map(String::as_str))
-                })
-                .collect()
+            manifest.runtime_referenced_files()
         };
-        for path in manifest.referenced_files() {
-            if crate::id::check_package_path(path).is_err()
-                || source.exists(path)
-                || market_media.contains(&path)
-            {
+        for path in referenced {
+            if crate::id::check_package_path(path).is_err() || source.exists(path) {
                 continue;
             }
             if libraries.contains(&path) {

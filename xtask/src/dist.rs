@@ -9,6 +9,7 @@
 //! Sizes are compared with the `app-bundle` and `installer` budgets; they fail the task only
 //! once those budgets are marked `enforced` in `tools/size-budget/budget.toml`.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -27,14 +28,16 @@ use crate::util::{
 };
 
 const USAGE: &str = "\
-Usage: cargo xtask dist [--target <triple>] [--no-build] [--for-trying-updates] [--builtin-plugins-only]
+Usage: cargo xtask dist [--target <triple>] [--no-build] [--for-trying-updates] [--builtin-plugins-only | --full-market]
 
 Builds `bae` in release mode and packages it into <target-dir>/dist/:
   macOS    BAE.app (ad-hoc signed, not notarized) and BAE-<version>-<arch>-macos.dmg
   Windows  BAE-<version>-<arch>-windows.zip (bae.exe, LICENSE, README.md)
 Both include ThirdPartyNotices/ (licenses of bundled third-party assets).
---builtin-plugins-only unpacks all bundled plugins into market/built-in/<id>/ (skipping
-images/cover.jpg) without catalog.signed, market/pictures/ or market/packages/.
+By default (--builtin-plugins-only), all 19 official plugins are unpacked directly into
+market/built-in/<id>/ (skipping images/cover.jpg) without catalog.signed, market/pictures/ or
+market/packages/, matching the personal default build without the Plug-in Market.
+Pass --full-market to include catalog.signed and market/packages/ for upstream-market builds.
 One that was built with BAE_UPDATE_KEY or BAE_UPDATE_RELEASES takes its updates from elsewhere
 and is packaged with --for-trying-updates alone.
 ";
@@ -83,16 +86,50 @@ fn copy_third_party_notices(ws: &Workspace, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Exact allowlist of the 19 official bundled plugins expected by `--builtin-plugins-only`.
+/// Any missing, duplicate, non-local, or unexpected plugin fails packaging instead of silently
+/// dropping assets or auto-promoting arbitrary entries.
+const OFFICIAL_BUILTIN_PLUGIN_IDS: [&str; 19] = [
+    "org.bae.controller",
+    "org.bae.crosshatch",
+    "org.bae.crt-screen",
+    "org.bae.duotone",
+    "org.bae.entrances",
+    "org.bae.flowing-gradient",
+    "org.bae.halftone",
+    "org.bae.honeycomb",
+    "org.bae.light-leak",
+    "org.bae.loop-keys",
+    "org.bae.loops",
+    "org.bae.lower-thirds",
+    "org.bae.motion-grid",
+    "org.bae.pixel-dither",
+    "org.bae.prism-split",
+    "org.bae.quick-fade",
+    "org.bae.snap-to-pixels",
+    "org.bae.stagger",
+    "org.bae.text-motion",
+];
+
+fn valid_builtin_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+}
+
 /// How bundled plugins in `market/` are packaged into the distribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarketLayout {
-    /// Upstream default: copy `catalog.signed`, unpack content effects/presets into
+    /// Upstream full market layout: copy `catalog.signed`, unpack content effects/presets into
     /// `market/built-in/<id>/`, and ship scripts/templates as `.baeplugin` archives in
     /// `market/packages/` for the Plug-in Market UI.
     Full,
-    /// Personal build without Plug-in Market: omit `catalog.signed`, `market/pictures/` and
-    /// `market/packages/`, and unpack all official plugins (effects, presets, scripts, templates)
-    /// directly into `market/built-in/<id>/` while skipping `images/cover.jpg`.
+    /// Personal default build without Plug-in Market: omit `catalog.signed`, `market/pictures/`
+    /// and `market/packages/`, strictly verify and unpack all 19 official plugins (effects,
+    /// presets, scripts, templates) into `market/built-in/<id>/` while skipping `images/cover.jpg`.
     BuiltinPluginsOnly,
 }
 
@@ -102,16 +139,63 @@ enum MarketLayout {
 /// (`bae_plugin::built_in`). What runs scripts is for the user to install, and a template is a file.
 fn copy_market(ws: &Workspace, dest: &Path, layout: MarketLayout) -> Result<()> {
     let from = ws.workspace_root.join("market");
-    let Ok(text) = fs::read_to_string(from.join("catalog.signed")) else {
+    let catalog_path = from.join("catalog.signed");
+    if layout == MarketLayout::BuiltinPluginsOnly {
+        let text = fs::read_to_string(&catalog_path).with_context(|| {
+            format!(
+                "missing or unreadable {} for --builtin-plugins-only",
+                catalog_path.display()
+            )
+        })?;
+        let (_, catalog) = crate::market::read(&text).context("market/catalog.signed")?;
+        let plugins = catalog["plugins"]
+            .as_array()
+            .context("market/catalog.signed is missing a `plugins` array")?;
+        let to = dest.join("market");
+        let mut seen = BTreeSet::new();
+        for plugin in plugins {
+            let id = plugin["id"]
+                .as_str()
+                .context("market/catalog.signed contains a plug-in without an `id`")?;
+            if !valid_builtin_plugin_id(id) {
+                bail!("invalid plug-in id `{id}` in market/catalog.signed");
+            }
+            if !seen.insert(id.to_owned()) {
+                bail!("duplicate plug-in id `{id}` in market/catalog.signed");
+            }
+            let package = &plugin["versions"][0]["package"];
+            let url = package["url"]
+                .as_str()
+                .with_context(|| format!("plug-in `{id}` is missing versions[0].package.url"))?;
+            if !url.starts_with("packages/") {
+                bail!("plug-in `{id}` has non-local package url `{url}`");
+            }
+            crate::market::here(&from, package)
+                .with_context(|| format!("plug-in `{id}` failed signed package verification"))?;
+            unpack(&from.join(url), &to.join("built-in").join(id), true).context(id.to_owned())?;
+        }
+        let expected: BTreeSet<String> = OFFICIAL_BUILTIN_PLUGIN_IDS
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if seen != expected {
+            let missing: Vec<_> = expected.difference(&seen).cloned().collect();
+            let unexpected: Vec<_> = seen.difference(&expected).cloned().collect();
+            bail!(
+                "official built-in plug-in set mismatch: missing={missing:?}, unexpected={unexpected:?}"
+            );
+        }
+        return Ok(());
+    }
+
+    let Ok(text) = fs::read_to_string(&catalog_path) else {
         println!("note: no market/catalog.signed: without a connection there will be no plug-ins");
         return Ok(());
     };
     let (_, catalog) = crate::market::read(&text).context("market/catalog.signed")?;
     let to = dest.join("market");
-    if layout == MarketLayout::Full {
-        fs::create_dir_all(to.join("packages"))?;
-        write_file(&to.join("catalog.signed"), text.as_bytes())?;
-    }
+    fs::create_dir_all(to.join("packages"))?;
+    write_file(&to.join("catalog.signed"), text.as_bytes())?;
     for plugin in catalog["plugins"].as_array().into_iter().flatten() {
         // (The newest one. Those of others are with their authors.)
         let package = &plugin["versions"][0]["package"];
@@ -123,22 +207,12 @@ fn copy_market(ws: &Workspace, dest: &Path, layout: MarketLayout) -> Result<()> 
                 let value = plugin[key].as_str().or(plugin["versions"][0][key].as_str());
                 value.is_some_and(|value| one_of.contains(&value))
             };
-            match layout {
-                MarketLayout::BuiltinPluginsOnly => {
-                    let id = plugin["id"].as_str().context("a plug-in without an id")?;
-                    unpack(&from.join(url), &to.join("built-in").join(id), true)
-                        .context(id.to_owned())?;
-                }
-                MarketLayout::Full
-                    if is("kind", &["effect", "preset"]) && is("level", &["content"]) =>
-                {
-                    let id = plugin["id"].as_str().context("a plug-in without an id")?;
-                    unpack(&from.join(url), &to.join("built-in").join(id), false)
-                        .context(id.to_owned())?;
-                }
-                MarketLayout::Full => {
-                    copy_file(&from.join(url), &to.join(url))?;
-                }
+            if is("kind", &["effect", "preset"]) && is("level", &["content"]) {
+                let id = plugin["id"].as_str().context("a plug-in without an id")?;
+                unpack(&from.join(url), &to.join("built-in").join(id), false)
+                    .context(id.to_owned())?;
+            } else {
+                copy_file(&from.join(url), &to.join(url))?;
             }
         }
     }
@@ -197,7 +271,8 @@ fn takes_other_releases(binary: &[u8]) -> bool {
 pub fn run(args: Vec<String>) -> Result<()> {
     let mut build = BuildArgs::default();
     let mut trying = false;
-    let mut market_layout = MarketLayout::Full;
+    // Matches the default personal `bae` build (`upstream-market` off).
+    let mut market_layout = MarketLayout::BuiltinPluginsOnly;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if build.accept(&arg, &mut it)? {
@@ -209,6 +284,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
         }
         if arg == "--builtin-plugins-only" {
             market_layout = MarketLayout::BuiltinPluginsOnly;
+            continue;
+        }
+        if arg == "--full-market" {
+            market_layout = MarketLayout::Full;
             continue;
         }
         if arg == "-h" || arg == "--help" {
@@ -1281,6 +1360,162 @@ mod tests {
             built_in
                 .join("org.bae.lower-thirds/templates/lower-thirds.bae")
                 .is_file()
+        );
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn builtin_plugins_only_rejects_missing_corrupt_or_mismatched_catalogs() {
+        let tmp = scratch_dir("builtin-strict");
+        let (from, to) = (tmp.join("market"), tmp.join("to"));
+        let ws = Workspace {
+            workspace_root: tmp.clone(),
+            ..test_workspace(&tmp)
+        };
+        // 1. Missing catalog.signed must error, not silently succeed.
+        assert!(copy_market(&ws, &to, MarketLayout::BuiltinPluginsOnly).is_err());
+
+        fs::create_dir_all(from.join("packages")).unwrap();
+        let pkg_path = from.join("packages/pkg.baeplugin");
+        let mut zip = ZipWriter::new(File::create(&pkg_path).unwrap());
+        zip.start_file("bae-plugin.toml", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"schema_version = 1\n").unwrap();
+        zip.finish().unwrap();
+        let (size, sha256) = crate::sign::signature::measure(&pkg_path).unwrap();
+        let write_cat = |catalog: serde_json::Value| {
+            let text = format!("BAE-MARKET 1\ned25519 0\n{catalog}\n");
+            fs::write(from.join("catalog.signed"), text).unwrap();
+        };
+        let entry = |id: &str, url: &str| {
+            serde_json::json!({
+                "id": id,
+                "versions": [{"package": {"url": url, "size": size, "sha256": sha256}}]
+            })
+        };
+
+        // 2. Missing plugins array.
+        write_cat(serde_json::json!({"number": 1}));
+        assert!(copy_market(&ws, &tmp.join("t2"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        // 3. Non-local package URL.
+        write_cat(serde_json::json!({
+            "number": 1,
+            "plugins": [entry("org.bae.controller", "https://example.com/a.baeplugin")]
+        }));
+        assert!(copy_market(&ws, &tmp.join("t3"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        // 4. Path traversal id.
+        write_cat(serde_json::json!({
+            "number": 1,
+            "plugins": [entry("../evil", "packages/pkg.baeplugin")]
+        }));
+        assert!(copy_market(&ws, &tmp.join("t4"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        // 5. Duplicate id.
+        write_cat(serde_json::json!({
+            "number": 1,
+            "plugins": [
+                entry("org.bae.controller", "packages/pkg.baeplugin"),
+                entry("org.bae.controller", "packages/pkg.baeplugin"),
+            ]
+        }));
+        assert!(copy_market(&ws, &tmp.join("t5"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        // 6. Incomplete set (only 1 of 19).
+        write_cat(serde_json::json!({
+            "number": 1,
+            "plugins": [entry("org.bae.controller", "packages/pkg.baeplugin")]
+        }));
+        assert!(copy_market(&ws, &tmp.join("t6"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        // 7. Extra unexpected plugin beyond the 19 official IDs.
+        let mut twenty: Vec<_> = OFFICIAL_BUILTIN_PLUGIN_IDS
+            .iter()
+            .map(|id| entry(id, "packages/pkg.baeplugin"))
+            .collect();
+        twenty.push(entry("org.bae.unexpected", "packages/pkg.baeplugin"));
+        write_cat(serde_json::json!({"number": 1, "plugins": twenty}));
+        assert!(copy_market(&ws, &tmp.join("t7"), MarketLayout::BuiltinPluginsOnly).is_err());
+
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn personal_macos_and_windows_bundles_stage_19_builtin_plugins_only() {
+        let tmp = scratch_dir("personal-bundles");
+        let binary = tmp.join("bae-bin");
+        fs::write(&binary, b"bin").unwrap();
+        let runner = tmp.join("runner-bin");
+        fs::write(&runner, b"runner").unwrap();
+        let binaries = Binaries {
+            app: &binary,
+            runner: &runner,
+        };
+        let ws = test_workspace(&tmp);
+
+        // macOS bundle: Contents/Resources/market/built-in/<id>/
+        let mac_stage = tmp.join("mac");
+        fs::create_dir_all(&mac_stage).unwrap();
+        let app = assemble_macos_bundle(
+            &ws,
+            binaries,
+            "0.2.10",
+            BUILT,
+            &mac_stage,
+            MarketLayout::BuiltinPluginsOnly,
+        )
+        .unwrap();
+        let mac_market = app.join("Contents/Resources/market");
+        assert!(!mac_market.join("catalog.signed").exists());
+        assert!(!mac_market.join("packages").exists());
+        assert!(!mac_market.join("pictures").exists());
+        for id in OFFICIAL_BUILTIN_PLUGIN_IDS {
+            let dir = mac_market.join("built-in").join(id);
+            assert!(dir.join("bae-plugin.toml").is_file(), "mac missing {id}");
+            assert!(!dir.join("images/cover.jpg").exists(), "mac cover in {id}");
+        }
+
+        // Windows bundle + zip: market/built-in/<id>/
+        let win_dist = tmp.join("win");
+        fs::create_dir_all(&win_dist).unwrap();
+        let target = Target {
+            triple: "x86_64-pc-windows-msvc".into(),
+            explicit: true,
+        };
+        let (win_stage, win_zip) = package_windows(
+            &ws,
+            binaries,
+            "0.2.10",
+            &target,
+            &win_dist,
+            DateTime::default(),
+            None,
+            MarketLayout::BuiltinPluginsOnly,
+        )
+        .unwrap();
+        let win_market = win_stage.join("market");
+        assert!(!win_market.join("catalog.signed").exists());
+        assert!(!win_market.join("packages").exists());
+        assert!(!win_market.join("pictures").exists());
+        for id in OFFICIAL_BUILTIN_PLUGIN_IDS {
+            let dir = win_market.join("built-in").join(id);
+            assert!(dir.join("bae-plugin.toml").is_file(), "win missing {id}");
+            assert!(!dir.join("images/cover.jpg").exists(), "win cover in {id}");
+        }
+        let zip_names: Vec<String> = zip_entries(&win_zip).into_iter().map(|e| e.0).collect();
+        assert!(!zip_names.iter().any(|n| n == "market/catalog.signed"));
+        assert!(!zip_names.iter().any(|n| n.starts_with("market/packages/")));
+        assert!(!zip_names.iter().any(|n| n.ends_with("/images/cover.jpg")));
+        assert!(
+            zip_names
+                .iter()
+                .any(|n| n == "market/built-in/org.bae.controller/scripts/main.js")
+        );
+        assert!(
+            zip_names
+                .iter()
+                .any(|n| n == "market/built-in/org.bae.lower-thirds/templates/lower-thirds.bae")
         );
         fs::remove_dir_all(tmp).unwrap();
     }

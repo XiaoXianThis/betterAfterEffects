@@ -1133,8 +1133,8 @@ impl PluginManifest {
         id::full_id(&self.plugin.id, &effect.id)
     }
 
-    /// Every package-relative file the manifest references.
-    pub fn referenced_files(&self) -> Vec<&str> {
+    /// Every package-relative file required at runtime (excludes `[market]` showcase media).
+    pub fn runtime_referenced_files(&self) -> Vec<&str> {
         let mut files: Vec<&str> = Vec::new();
         files.extend(self.plugin.icon.as_deref());
         if let Some(native) = &self.native {
@@ -1157,6 +1157,12 @@ impl PluginManifest {
         files.extend(self.commands.iter().map(|c| c.schema.as_str()));
         let own = self.presets.iter().chain(&self.templates);
         files.extend(own.map(|f| f.file.as_str()));
+        files
+    }
+
+    /// Every package-relative file the manifest references (runtime files plus `[market]` media).
+    pub fn referenced_files(&self) -> Vec<&str> {
+        let mut files = self.runtime_referenced_files();
         if let Some(market) = &self.market {
             files.extend(market.cover.as_deref());
             files.extend(market.screenshots.iter().map(String::as_str));

@@ -59,3 +59,5 @@ bae-motion.workspace = true
 # Builds the C example and test plugins in tests/native.rs (already in the lockfile).
 cc.workspace = true
 tempfile.workspace = true
+# Unpacks official .baeplugin archives in host.rs built-in packaging E2E test (already in lockfile).
+zip.workspace = true

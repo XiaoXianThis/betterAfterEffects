@@ -313,17 +313,24 @@ fn runtime_load_unload_does_not_leak_gpu_resources() {
     assert!(regs.definitions.iter().next().is_none() && regs.library.is_empty());
 }
 
-/// All 19 official plugins (10 effects, 3 preset packs, 5 scripts with `project = "write"`,
-/// 1 project template) load cleanly under `Scope::BuiltIn` even when `images/cover.jpg` is
-/// stripped by `--builtin-plugins-only` packaging without `bae-market`.
+/// All 19 official plugins packaged in `market/packages/*.baeplugin` (10 effects, 3 preset packs /
+/// 34 presets, 5 scripts with `project = "write"` / 12 commands, 1 project template) load cleanly
+/// from both macOS (`Contents/Resources/market/built-in`) and Windows (`market/built-in`) personal
+/// staging layouts when `images/cover.jpg` is stripped without `bae-market`.
+///
+/// The same cover-less package is still strictly rejected by `Package::load` (`bae plugin check`)
+/// and by `Scope::User` loading, and a missing `plugin.icon` that happens to share the `cover`
+/// path is never masked by the built-in market-media exemption.
 #[test]
 fn builtin_scope_loads_all_19_official_plugins_without_cover() {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Read as _;
     use std::sync::Mutex;
 
     use bae_app::AppBuilder;
+    use bae_model::DynCommand;
     use bae_plugin::scripts::{ScriptBindings, ScriptEntry, TemplateEntry};
-    use bae_plugin::{PluginModule, PluginRuntime};
+    use bae_plugin::{MemorySource, Package, PluginModule, PluginRuntime};
 
     #[derive(Debug, Default)]
     struct RecordedBindings {
@@ -343,92 +350,209 @@ fn builtin_scope_loads_all_19_official_plugins_without_cover() {
         }
     }
 
-    fn copy_without_cover(src: &Path, dst: &Path, root: &Path) {
-        std::fs::create_dir_all(dst).unwrap();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let rel = path.strip_prefix(root).unwrap();
-            if rel == Path::new("images/cover.jpg") {
+    fn stage_official_packages_without_cover(packages_dir: &Path, built_in: &Path) -> usize {
+        std::fs::create_dir_all(built_in).unwrap();
+        let mut unpacked = 0usize;
+        for entry in std::fs::read_dir(packages_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("baeplugin") {
                 continue;
             }
-            let target = dst.join(entry.file_name());
-            if path.is_dir() {
-                copy_without_cover(&path, &target, root);
-            } else {
-                std::fs::copy(&path, &target).unwrap();
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let id = stem
+                .rsplit_once('-')
+                .map(|(id, _)| id)
+                .expect("package filename <id>-<version>.baeplugin");
+            let dest_root = built_in.join(id);
+            let file = std::fs::File::open(&path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            for i in 0..archive.len() {
+                let mut member = archive.by_index(i).unwrap();
+                let Some(rel) = member.enclosed_name() else {
+                    continue;
+                };
+                if member.is_dir() || rel == Path::new("images/cover.jpg") {
+                    continue;
+                }
+                let target = dest_root.join(&rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                let mut bytes = Vec::new();
+                member.read_to_end(&mut bytes).unwrap();
+                std::fs::write(&target, &bytes).unwrap();
             }
+            assert!(!dest_root.join("images/cover.jpg").exists());
+            unpacked += 1;
         }
+        unpacked
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let built_in = tmp.path().join("built-in");
-    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/market");
-    let mut copied = 0usize;
-    for entry in std::fs::read_dir(&source_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.join("bae-plugin.toml").is_file() {
-            let dest = built_in.join(path.file_name().unwrap());
-            copy_without_cover(&path, &dest, &path);
-            assert!(!dest.join("images/cover.jpg").exists());
-            copied += 1;
-        }
-    }
-    assert_eq!(copied, 19);
+    let packages_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../market/packages");
+    let macos_built_in = tmp
+        .path()
+        .join("BetterEffects.app/Contents/Resources/market/built-in");
+    let windows_built_in = tmp.path().join("BetterEffects-win/market/built-in");
 
-    let bindings = Arc::new(RecordedBindings::default());
-    let mut builder = AppBuilder::new();
-    builder.insert_resource::<Arc<dyn ScriptBindings>>(bindings.clone());
-    builder.add_module(PluginModule);
-    let app = builder.build();
-    let runtime = app.resource::<PluginRuntime>().unwrap();
-    let loaded = runtime.load_dirs(&[PluginDir::new(&built_in, Scope::BuiltIn)]);
-    assert!(
-        runtime.problems().is_empty(),
-        "unexpected built-in plugin load problems: {:?}",
-        runtime.problems()
+    assert_eq!(
+        stage_official_packages_without_cover(&packages_dir, &macos_built_in),
+        19
     );
-    assert_eq!(loaded.len(), 19, "loaded plugins: {loaded:?}");
+    assert_eq!(
+        stage_official_packages_without_cover(&packages_dir, &windows_built_in),
+        19
+    );
 
-    // Verify effects, presets, scripts (including `project:write`), and template registrations.
-    let effects_count =
-        runtime.with_host(|h| h.plugins().filter(|p| !p.effects.is_empty()).count());
-    assert_eq!(effects_count, 10);
-    assert!(!runtime.presets().is_empty());
-
-    let scripts = runtime.scripts();
-    for expected_cmd in [
+    let expected_script_plugins = [
+        "org.bae.controller",
+        "org.bae.loop-keys",
+        "org.bae.quick-fade",
+        "org.bae.snap-to-pixels",
+        "org.bae.stagger",
+    ];
+    let expected_commands = [
         "plugin.org.bae.controller.make",
         "plugin.org.bae.loop-keys.cycle",
+        "plugin.org.bae.loop-keys.ping-pong",
+        "plugin.org.bae.loop-keys.stop",
         "plugin.org.bae.quick-fade.both",
+        "plugin.org.bae.quick-fade.in",
+        "plugin.org.bae.quick-fade.out",
+        "plugin.org.bae.snap-to-pixels.grid",
         "plugin.org.bae.snap-to-pixels.pixels",
         "plugin.org.bae.stagger.down",
-    ] {
+        "plugin.org.bae.stagger.random",
+        "plugin.org.bae.stagger.up",
+    ];
+
+    for built_in in [&macos_built_in, &windows_built_in] {
+        let bindings = Arc::new(RecordedBindings::default());
+        let mut builder = AppBuilder::new();
+        builder.insert_resource::<Arc<dyn ScriptBindings>>(bindings.clone());
+        builder.add_module(PluginModule);
+        let mut app = builder.build();
+        let runtime = app.resource::<PluginRuntime>().unwrap().clone();
+        let loaded = runtime.load_dirs(&[PluginDir::new(built_in, Scope::BuiltIn)]);
         assert!(
-            scripts.iter().any(|s| s.info.id == expected_cmd),
-            "missing built-in script command {expected_cmd} in {:?}",
-            scripts.iter().map(|s| &s.info.id).collect::<Vec<_>>()
+            runtime.problems().is_empty(),
+            "unexpected built-in plugin load problems in {}: {:?}",
+            built_in.display(),
+            runtime.problems()
+        );
+        assert_eq!(loaded.len(), 19, "loaded plugins: {loaded:?}");
+
+        // 10 WGSL effects.
+        let effects_count =
+            runtime.with_host(|h| h.plugins().filter(|p| !p.effects.is_empty()).count());
+        assert_eq!(effects_count, 10);
+
+        // 3 preset packs with 34 total presets, all files present on disk.
+        let presets = runtime.presets();
+        let preset_plugins: BTreeSet<&str> = presets.iter().map(|p| p.plugin.as_str()).collect();
+        assert_eq!(
+            preset_plugins,
+            BTreeSet::from(["org.bae.entrances", "org.bae.loops", "org.bae.text-motion"])
+        );
+        assert_eq!(presets.len(), 34, "presets: {presets:?}");
+        assert!(presets.iter().all(|p| p.path.is_file()));
+
+        // All 5 script plugins keep ProjectAccess::Write and register all 12 commands.
+        runtime.with_host(|h| {
+            for plugin_id in expected_script_plugins {
+                let plugin = h
+                    .get(plugin_id)
+                    .unwrap_or_else(|| panic!("missing script plugin {plugin_id}"));
+                assert_eq!(plugin.scope, Scope::BuiltIn);
+                assert_eq!(
+                    plugin.package.manifest.permissions.project,
+                    Some(bae_script::ProjectAccess::Write),
+                    "expected write access for {plugin_id}"
+                );
+            }
+        });
+        let scripts = runtime.scripts();
+        let actual_script_ids: BTreeSet<&str> =
+            scripts.iter().map(|s| s.info.id.as_str()).collect();
+        assert_eq!(
+            actual_script_ids,
+            BTreeSet::from(expected_commands),
+            "registered script menu entries mismatch"
+        );
+        let cmd_registry = app.registry::<dyn DynCommand>();
+        let cmd_snapshot = cmd_registry.snapshot();
+        for cmd_id in expected_commands {
+            assert!(
+                cmd_snapshot.get(cmd_id).is_some(),
+                "script command {cmd_id} missing from DynCommand registry"
+            );
+        }
+
+        // 1 project template (`org.bae.lower-thirds`) registered for File > New > From Template.
+        let templates = runtime.templates();
+        assert_eq!(templates.len(), 1, "templates: {templates:?}");
+        assert_eq!(templates[0].plugin, "org.bae.lower-thirds");
+        assert_eq!(templates[0].name, "Lower Thirds");
+        assert!(templates[0].path.is_file());
+        let recorded_templates = bindings.templates.lock().unwrap();
+        assert_eq!(
+            recorded_templates.get("org.bae.lower-thirds").map(Vec::len),
+            Some(1)
         );
     }
-    // Verify `org.bae.controller` preserves `project = "write"` permission under Scope::BuiltIn.
-    runtime.with_host(|h| {
-        let controller = h.get("org.bae.controller").unwrap();
-        assert_eq!(controller.scope, Scope::BuiltIn);
-        assert_eq!(
-            controller.package.manifest.permissions.project,
-            Some(bae_script::ProjectAccess::Write)
-        );
-    });
 
-    // Verify template (`org.bae.lower-thirds`) is registered for File > New > From Template.
-    let templates = runtime.templates();
-    assert_eq!(templates.len(), 1, "templates: {templates:?}");
-    assert_eq!(templates[0].plugin, "org.bae.lower-thirds");
-    assert_eq!(templates[0].name, "Lower Thirds");
-    assert!(templates[0].path.is_file());
-    let recorded_templates = bindings.templates.lock().unwrap();
-    assert_eq!(
-        recorded_templates.get("org.bae.lower-thirds").map(Vec::len),
-        Some(1)
+    // The exact same cover-less package must still fail `Package::load` (`bae plugin check`) and
+    // non-BuiltIn (`Scope::User`) loading.
+    let coverless = DirSource::new(macos_built_in.join("org.bae.controller"));
+    let check_err = Package::load(&coverless)
+        .expect_err("Package::load must reject a cover-less package for bae plugin check");
+    assert!(
+        check_err
+            .iter()
+            .any(|d| d.message.contains("images/cover.jpg")),
+        "expected missing cover diagnostic, got: {check_err:?}"
+    );
+    let mut user_host = PluginHost::default();
+    let mut regs = EffectRegistries::default();
+    let user_err = user_host
+        .load_from(&coverless, Scope::User, &mut regs)
+        .expect_err("Scope::User must reject a cover-less package");
+    assert!(
+        matches!(user_err, LoadError::Invalid(ref diags) if diags.iter().any(|d| d.message.contains("images/cover.jpg"))),
+        "expected invalid missing cover under Scope::User, got: {user_err:?}"
+    );
+
+    // Narrow exemption check: if `plugin.icon` shares a path with `market.cover`, omitting that
+    // file must still fail even under `Package::load_builtin`.
+    let shared_icon_manifest = r#"schema_version = 1
+[plugin]
+id = "com.example.shared-icon"
+version = "1.0.0"
+api = "0.1"
+name = "Shared Icon"
+icon = "images/cover.jpg"
+
+[market]
+category = "color"
+about = "Shared icon and cover path"
+cover = "images/cover.jpg"
+
+[[effect]]
+id = "tint"
+name = "Tint"
+category = "Color Correction"
+implementation = "wgsl"
+shader = "tint.wgsl"
+"#;
+    let shared_icon_pkg = MemorySource::new("shared-icon")
+        .with_file("bae-plugin.toml", shared_icon_manifest)
+        .with_file("tint.wgsl", SHADER);
+    let icon_err = Package::load_builtin(&shared_icon_pkg)
+        .expect_err("missing plugin.icon must still fail even if it matches market.cover");
+    assert!(
+        icon_err
+            .iter()
+            .any(|d| d.message.contains("images/cover.jpg")),
+        "expected missing icon diagnostic, got: {icon_err:?}"
     );
 }
