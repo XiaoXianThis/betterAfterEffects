@@ -99,7 +99,11 @@ pub fn main() -> ExitCode {
 
 /// What `bae update` and the window bring up to date.
 fn this_product() -> bae_update::Product {
-    bae_update::Product::bae(bae_platform::VERSION)
+    let mut product = bae_update::Product::bae(bae_platform::VERSION);
+    // Personal custom fork: disable automatic checks and prevent upstream
+    // official packages from overwriting this build.
+    product.keys.clear();
+    product
 }
 
 /// Packaging runs the same shader generators and FXC path as the desktop app. One

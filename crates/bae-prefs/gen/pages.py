@@ -132,14 +132,14 @@ BAE_PAGES = [
     (
         "updates", "Updates", "更新",
         'Item::Group("New Versions", &['
-        'Item::P(b("updates.check_automatically", "Check for new versions automatically", true)), '
-        'Item::P(b("updates.download_in_background", "Download new versions in the background, then ask", true)'
+        'Item::P(b("updates.check_automatically", "Check for new versions automatically", false)), '
+        'Item::P(b("updates.download_in_background", "Download new versions in the background, then ask", false)'
         '.when(When::On("updates.check_automatically")).indent()), '
         'Item::P(b("updates.install_automatically", "Install them when BAE quits, without asking", false)'
         '.when(When::On("updates.check_automatically")).indent()), '
         'Item::Row(&[Item::Button("updates.check_now", "Check Now"), Item::Info("", "<UpdateStatus>")])]), '
         'Item::Group("Plug-ins", &['
-        'Item::P(b("updates.plug_ins_automatically", "Update plug-ins that carry no code by themselves, once a day", true)'
+        'Item::P(b("updates.plug_ins_automatically", "Update plug-ins that carry no code by themselves, once a day", false)'
         '.when(When::On("updates.check_automatically"))), '
         'Item::Info("Only versions that draw the same. The one before is kept: Window > Plug-in Market > Installed goes back to it.", "")]), '
         'Item::Info("This version:", "<Version>"), Item::Info("Last checked:", "<LastChecked>"), '

@@ -793,6 +793,8 @@ mod tests {
             h.run_steps(3);
         };
         let now = Instant::now();
+        assert!(!h.state().updates.by_itself(), "disabled by default");
+        choose(&h, AUTOMATICALLY, true);
         let updates = &mut h.state_mut().updates;
         assert_eq!(updates.tick(now), None, "not before there is a window");
         updates.window_shown(now);
