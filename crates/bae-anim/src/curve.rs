@@ -228,7 +228,7 @@ impl Curve {
         self.keys.iter().map(|k| (k.time, &k.value))
     }
 
-    /// The keyframe `index`, from 0.
+    /// Keyframe `index` (0-based, in time order).
     pub fn key(&self, index: usize) -> Option<(Time, &Value)> {
         self.keys.get(index).map(|k| (k.time, &k.value))
     }
