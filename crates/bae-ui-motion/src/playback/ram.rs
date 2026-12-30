@@ -343,10 +343,14 @@ mod tests {
                     bytes_per_row: 16,
                     data: vec![value; 64],
                 }),
+                comp: bae_model::PrimPath::new("/comp").unwrap(),
                 rect: IRect::from_size(4, 4),
                 errors: Vec::new(),
                 channels: None,
                 working: None,
+                eval_breakdown: EvalBreakdown::default(),
+                eval_layer_times: Arc::from([]),
+                render_timing: Arc::new(RenderTiming::default()),
             };
             (frame.upload(&gpu, &registry, &spares, bae_model::Time(0))).expect("a frame")
         };
