@@ -71,7 +71,7 @@ impl Default for SurfaceOptions {
     fn default() -> Self {
         Self {
             present_mode: PresentModePreference::Vsync,
-            frame_latency: 2,
+            frame_latency: 1,
             color: SurfaceColorPreference::Sdr,
         }
     }

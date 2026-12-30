@@ -912,6 +912,10 @@ impl CompositionViewer {
                 .filter(|(p, _)| p == &info.path)
                 .map_or_else(|| s.time(&info.path), |(_, t)| *t)
         };
+        if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+            let overrides = session.lock().live_overrides(cx.stage);
+            return async_eval.evaluate_comp(cx.stage, &info.path, time, overrides, None, None);
+        }
         live_evaluator(&mut self.eval, cx, session)
             .evaluate_comp_shared(cx.stage, &info.path, time)
             .ok()
@@ -1355,6 +1359,7 @@ impl Panel for CompositionViewer {
             let mut s = session.lock();
             if !ui.input(|i| i.pointer.primary_down()) {
                 s.held_viewer_time = None;
+                s.cti_scrubbing = false;
             }
             s.held_viewer_time
                 .as_ref()
@@ -1610,9 +1615,18 @@ impl Panel for CompositionViewer {
             reduced = Some((smaller, "While Playing"));
         }
         // Fast Previews while something is dragged.
-        let interacting = resp.dragged() || self.select.busy() || session.lock().scrub.is_some();
+        let interacting = resp.dragged()
+            || self.select.busy()
+            || session.lock().scrub.is_some()
+            || session.lock().cti_scrubbing;
         if let Some(g) = self.gpu.as_ref() {
-            self.adaptive.observe(&info.path, g.take_cost());
+            let cost = g.take_cost();
+            if let Some(c) = cost {
+                let mut s = session.lock();
+                s.frame_render_time = Some(c.total());
+                s.frame_timing = Some(c.breakdown);
+            }
+            self.adaptive.observe(&info.path, cost);
         }
         // Adaptive Resolution: the finest factor that keeps up while the
         // pointer moves; the viewer's own once it rests.
@@ -1871,16 +1885,33 @@ impl Panel for CompositionViewer {
                 } else {
                     range
                 };
-                let (skip, repeat) = {
+                let (skip, repeat, auto_drop, cti_scrubbing) = {
                     let s = session.lock();
                     let options = s.preview_options();
-                    (options.skip, options.repeat)
+                    (
+                        options.skip,
+                        options.repeat,
+                        options.auto_drop_frames,
+                        s.cti_scrubbing,
+                    )
                 };
                 let looping = playback.is_some() && caching.is_none() && repeat;
                 let mut shown_now = false;
                 let per_refresh = playback.as_ref().filter(|_| skip == 0);
                 let per_refresh = per_refresh.map_or(1, |pb| pb.frames_per_refresh());
+                let frame_nr = ui.ctx().cumulative_frame_nr();
+                let measure = session
+                    .lock()
+                    .timing_column_frame
+                    .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
                 gpu.playback.set_per_refresh(per_refresh);
+                gpu.playback
+                    .set_auto_drop_frames(auto_drop && playback.is_some() && caching.is_none());
+                gpu.playback.set_scrubbing(cti_scrubbing);
+                if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                    async_eval.set_scrubbing(cti_scrubbing);
+                }
+                gpu.playback.set_measure_layer_times(measure);
                 if let Some((image, actual, errors)) = gpu.playback.poll(
                     cx.stage,
                     cx.resources,
@@ -1977,13 +2008,20 @@ impl Panel for CompositionViewer {
         if self.gpu.is_none() && playback.as_ref().is_some_and(|pb| pb.caching.is_some()) {
             session.lock().finish_cache(&info, false);
         }
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let measure = session
+            .lock()
+            .timing_column_frame
+            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
         if playback.is_some() && self.gpu.is_some() && !editing {
             // (What was drawn here before is older from now on.)
-            if completed.is_some()
-                && let Some(g) = self.gpu.as_mut()
-                && let Some(frame) = g.playback.shown_texture()
-            {
-                g.show_cached(frame);
+            if let Some(g) = self.gpu.as_mut() {
+                if completed.is_some()
+                    && let Some(frame) = g.playback.shown_texture()
+                {
+                    g.show_cached(frame);
+                }
+                g.sync_playback_timings(cx.resources, &info.path, measure, true);
             }
             let completed = keep_picture(
                 &mut self.last_picture,
@@ -2102,36 +2140,68 @@ impl Panel for CompositionViewer {
         let live = session.lock().live_overrides(cx.stage);
         let with_edits = follow::merged(&live, &edits);
         let mut follow = self.followers.follow();
-        let eval = self.eval.get(cx.stage);
-        eval.set_only_seen(Some(bae_render::effect::only_seen(true)));
-        eval.set_seen_too(framed_inside(cx.stage, &session.lock().selected_layers));
-        eval.set_overrides(match follow {
-            true => with_edits.clone(),
-            false => live,
-        });
-        if let Some(g) = &self.gpu
-            && !eval
-                .image_samples()
-                .is_some_and(|s| std::sync::Arc::ptr_eq(s, g.samples()))
-        {
-            eval.set_image_samples(Some(g.samples().clone()));
-        }
+        let active_overrides = if follow { with_edits.clone() } else { live };
+        let samples = self.gpu.as_ref().map(|g| g.samples().clone());
         // The evaluation of the last frame when nothing changed since, and
         // after an edit only the layers it touched evaluated again; shared
         // with the live renderer, copied only when drags change it here.
-        let mut comp = match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
-            Ok(c) => c,
-            Err(e) => {
-                ui.painter().text(
-                    area.center(),
-                    Align2::CENTER_CENTER,
-                    e.to_string(),
-                    theme::body(),
-                    color::TEXT_DIM,
-                );
-                return;
-            }
-        };
+        let (mut comp, eval_time, eval_layer_times) =
+            if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                match async_eval.evaluate_comp(
+                    cx.stage,
+                    &info.path,
+                    time,
+                    active_overrides,
+                    samples.clone(),
+                    Some(ui.ctx()),
+                ) {
+                    Some(c) => {
+                        let (et, lt) = async_eval
+                            .comp_eval_timings(&info.path)
+                            .unwrap_or((std::time::Duration::ZERO, None));
+                        (c, et, lt)
+                    }
+                    None => {
+                        bar::bottom_bar(ui, cx, bar, self, &info, time, mag, &session, None);
+                        return;
+                    }
+                }
+            } else {
+                let eval = self.eval.get(cx.stage);
+                eval.set_only_seen(Some(bae_render::effect::only_seen(true)));
+                eval.set_seen_too(framed_inside(cx.stage, &session.lock().selected_layers));
+                eval.set_measure_layer_times(measure);
+                eval.set_overrides(active_overrides);
+                if let Some(samples) = &samples
+                    && !eval
+                        .image_samples()
+                        .is_some_and(|s| std::sync::Arc::ptr_eq(s, samples))
+                {
+                    eval.set_image_samples(Some(samples.clone()));
+                }
+                match eval.evaluate_comp_shared(cx.stage, &info.path, time) {
+                    Ok(c) => (c, eval.last_eval_time(), eval.last_layer_times_shared()),
+                    Err(e) => {
+                        ui.painter().text(
+                            area.center(),
+                            Align2::CENTER_CENTER,
+                            e.to_string(),
+                            theme::body(),
+                            color::TEXT_DIM,
+                        );
+                        return;
+                    }
+                }
+            };
+        if let Some(g) = self.gpu.as_mut() {
+            g.sync_timings(
+                cx.resources,
+                &info.path,
+                eval_time,
+                eval_layer_times.as_deref(),
+                measure,
+            );
+        }
         // Expression errors at this time: the banner and the timeline's icons.
         {
             let mut s = session.lock();
@@ -2160,8 +2230,22 @@ impl Panel for CompositionViewer {
         }
         let now = std::time::Instant::now();
         if !edits.is_empty() && self.followers.due(now) {
-            eval.set_overrides(with_edits);
-            if let Ok(evaluated) = eval.evaluate_comp_shared(cx.stage, &info.path, time) {
+            let evaluated =
+                if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+                    async_eval.evaluate_comp(
+                        cx.stage,
+                        &info.path,
+                        time,
+                        with_edits,
+                        samples,
+                        Some(ui.ctx()),
+                    )
+                } else {
+                    let eval = self.eval.get(cx.stage);
+                    eval.set_overrides(with_edits);
+                    eval.evaluate_comp_shared(cx.stage, &info.path, time).ok()
+                };
+            if let Some(evaluated) = evaluated {
                 follow::look(&mut self.followers, evaluated, &mut comp, now);
                 follow = self.followers.follow();
             }
@@ -2216,6 +2300,10 @@ impl Panel for CompositionViewer {
             select_tool::center_anchors(cx, &session, &info, &comp);
         }
 
+        let cti_scrubbing = session.lock().cti_scrubbing;
+        if let Some(async_eval) = cx.resources.get::<crate::async_eval::AsyncEval>() {
+            async_eval.set_scrubbing(cti_scrubbing);
+        }
         if let Some(g) = self.gpu.as_mut() {
             g.display = self.display.render();
             g.roi = self.display.roi();
@@ -2224,6 +2312,7 @@ impl Panel for CompositionViewer {
             g.never_waits = true;
             // Edits render on the live thread, never on this one.
             g.live_edit = editing.then(|| ui.input(|i| !i.raw.events.is_empty()));
+            g.scrubbing = cti_scrubbing;
             g.edit_overrides = if follow { edits } else { Vec::new() };
         }
         // Display colour management for every preview (stills, playback,
@@ -2234,15 +2323,11 @@ impl Panel for CompositionViewer {
             options.display_color_management,
             options.simulate_output,
         );
-        let frame_nr = ui.ctx().cumulative_frame_nr();
-        let measure = session
-            .lock()
-            .timing_column_frame
-            .is_some_and(|shown| frame_nr.saturating_sub(shown) <= 1);
-        // Live edits, other 3D views than the active camera, the Render Time
-        // column (it times this render), Show Channel / Exposure and a region
-        // of interest render here; otherwise the frame comes from the
-        // background renderer and its cache. Wireframe draws no picture.
+        // Live edits, other 3D views than the active camera, Show Channel /
+        // Exposure and a region of interest render here (routing through the
+        // background live thread while dragging or scrubbing); otherwise
+        // frames (including the Render Time column) come from the background
+        // playback worker so scrubbing and clicking never block the UI thread.
         let (histogram_wanted, histogram_stamp) = {
             let s = session.lock();
             (
@@ -2256,7 +2341,6 @@ impl Panel for CompositionViewer {
         let histogram_now = histogram_wanted.map(|effect| (effect, comp.time, cx.stage.revision()));
         let direct = editing
             || view_camera.is_some()
-            || measure
             || self.display.render() != bae_render::Display::default()
             || self.display.roi().is_some();
         // Frames that stopped following one another (playback through this
@@ -2293,12 +2377,14 @@ impl Panel for CompositionViewer {
                 )
             })
         } else {
-            if completed.is_some()
-                && let Some(g) = self.gpu.as_mut()
-                && let Some(frame) = g.playback.shown_texture()
-            {
-                session.lock().channel_frame = g.playback.shown_channels();
-                g.show_cached(frame);
+            if let Some(g) = self.gpu.as_mut() {
+                if completed.is_some()
+                    && let Some(frame) = g.playback.shown_texture()
+                {
+                    session.lock().channel_frame = g.playback.shown_channels();
+                    g.show_cached(frame);
+                }
+                g.sync_playback_timings(cx.resources, &info.path, measure, false);
             }
             // Once the comp is on screen: the warm-up never delays the first
             // picture.
@@ -2653,7 +2739,7 @@ impl Panel for CompositionViewer {
         particle_guides::paint(
             &clip,
             cx.stage,
-            eval,
+            self.eval.get(cx.stage),
             &comp,
             &view,
             &selected,

@@ -743,6 +743,7 @@ impl BatchTarget<'_> {
 pub struct FrameBatches {
     gpu: Arc<GpuContext>,
     batches: Vec<Box<dyn FrameBatch>>,
+    touched: bool,
 }
 
 impl FrameBatches {
@@ -750,7 +751,13 @@ impl FrameBatches {
         Self {
             gpu,
             batches: Vec::new(),
+            touched: false,
         }
+    }
+
+    /// Returns whether a source added work via [`Self::get`] since the last call.
+    pub(crate) fn take_touched(&mut self) -> bool {
+        std::mem::take(&mut self.touched)
     }
 
     /// The context the frame renders on.
@@ -760,6 +767,7 @@ impl FrameBatches {
 
     /// The frame's batch of type `T` (made on first use).
     pub fn get<T: FrameBatch + Default>(&mut self) -> &mut T {
+        self.touched = true;
         let found = self
             .batches
             .iter()

@@ -476,7 +476,10 @@ impl FileAudio {
         let native = match NativeAudio::open(path) {
             Ok(reader) if !reader.may_be_half() && !reader.searched => {
                 let backend = Reader::Native(Box::new(reader));
-                return Ok(Self { backend });
+                return Ok(Self {
+                    backend,
+                    visual_cache: None,
+                });
             }
             Err(error @ MediaError::Io { .. }) => return Err(error),
             native => native,
@@ -571,6 +574,9 @@ struct NativeAudio {
     searched: bool,
     /// Silence before the sound, which begins later than the picture.
     delay: u64,
+    /// Number of format seeks performed (for sliding-window regression tests).
+    #[cfg(test)]
+    seeks: u64,
 }
 
 impl std::fmt::Debug for NativeAudio {
@@ -584,6 +590,10 @@ impl std::fmt::Debug for NativeAudio {
 
 /// How far ahead (in seconds) reading continues instead of seeking.
 const READ_AHEAD_SECONDS: u64 = 2;
+/// How much decoded PCM history (in seconds) to retain behind the end of the
+/// last read so overlapping analysis windows (e.g. Audio Waveform / Spectrum)
+/// advance frame by frame without re-seeking on every frame.
+const WINDOW_HISTORY_SECONDS: u64 = 2;
 /// Sample frames decoded before the ones a seek is for: eight packets of AAC,
 /// seven of MP3.
 const PREROLL: u64 = 8192;
@@ -643,6 +653,8 @@ impl NativeAudio {
             at_end: false,
             priming: trim.priming,
             delay: trim.delay,
+            #[cfg(test)]
+            seeks: 0,
         })
     }
 
@@ -710,6 +722,10 @@ impl NativeAudio {
                 .max(self.delay as i64) as u64,
         };
         self.at_end = false;
+        #[cfg(test)]
+        {
+            self.seeks += 1;
+        }
         Ok(())
     }
 
@@ -741,6 +757,8 @@ impl NativeAudio {
             // (The decoder leaves out what the packet has before the sound.)
             let from = packet.pts.get() + packet.trim_start.get() as i64;
             let pts = self.placed(frames_from_ts(from, self.time_base, self.info.sample_rate));
+            let at_delay = self.window.is_empty() || self.window_end() == self.delay;
+            let channels = self.channels();
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // A corrupt packet: skip it, like players do.
@@ -750,11 +768,11 @@ impl NativeAudio {
             let n = decoded.samples_interleaved();
             // Frames before the first are encoder delay.
             let first = self.delay as i64;
-            if self.window.is_empty() || self.window_end() == self.delay {
+            if at_delay {
                 if pts < first {
                     self.scratch.resize(n, 0.0);
                     decoded.copy_to_slice_interleaved(&mut self.scratch);
-                    let skip = ((first - pts) as usize * self.channels()).min(n);
+                    let skip = ((first - pts) as usize * channels).min(n);
                     if skip >= n {
                         continue;
                     }
@@ -796,11 +814,17 @@ impl NativeAudio {
         while self.window_end() < end && !self.at_end {
             self.decode_next()?;
         }
-        // Drop what lies before `start` to keep the window small.
-        if start > self.start {
-            let drop = ((start - self.start) as usize * channels).min(self.window.len());
-            self.window.drain(..drop);
-            self.start += (drop / channels) as u64;
+        // Retain a bounded sliding history behind `end` so overlapping window
+        // reads (Audio Waveform / Audio Spectrum advancing one video frame at a
+        // time across a 90–1000 ms window) hit memory without re-seeking.
+        // Compact only above 2× the history budget so draining is amortized O(1).
+        let history = (u64::from(self.info.sample_rate) * WINDOW_HISTORY_SECONDS).max(count);
+        let keep_from = start.min(end.saturating_sub(history));
+        let window_frames = (self.window.len() / channels) as u64;
+        if keep_from > self.start && window_frames > history.saturating_mul(2) {
+            let drop_frames = (keep_from - self.start).min(window_frames);
+            self.window.drain(..drop_frames as usize * channels);
+            self.start += drop_frames;
         }
         let from = ((start.saturating_sub(self.start)) as usize * channels).min(self.window.len());
         let to = ((end.saturating_sub(self.start)) as usize * channels).min(self.window.len());
@@ -984,5 +1008,68 @@ mod tests {
         // 0.25 s .. 0.55 s at 100 frames per bucket → buckets 2..6.
         let range = wave.bucket_range(Time::from_seconds(0.25), Time::from_seconds(0.55));
         assert_eq!(range, 2..6);
+    }
+
+    #[test]
+    fn overlapping_window_reads_avoid_reseeking_and_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slide.wav");
+        let rate = 8_000_u32;
+        let total_frames = rate as usize * 8; // 8 seconds
+        let mut raw = Vec::with_capacity(44 + total_frames * 2);
+        let data_bytes = (total_frames * 2) as u32;
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        raw.extend_from_slice(b"WAVEfmt ");
+        raw.extend_from_slice(&16_u32.to_le_bytes());
+        raw.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        raw.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        raw.extend_from_slice(&rate.to_le_bytes());
+        raw.extend_from_slice(&(rate * 2).to_le_bytes());
+        raw.extend_from_slice(&2_u16.to_le_bytes());
+        raw.extend_from_slice(&16_u16.to_le_bytes());
+        raw.extend_from_slice(b"data");
+        raw.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..total_frames {
+            let s = ((i % 2000) as i16 - 1000) * 16;
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&path, raw).unwrap();
+
+        let mut audio = NativeAudio::open(&path).unwrap();
+        // Simulate Audio Waveform reading a 1-second window in 1024-sample
+        // chunks while advancing 1/60s (~133 samples) per frame for 5 seconds.
+        let window_len = u64::from(rate);
+        let step = u64::from(rate) / 60;
+        for frame in 0..300_u64 {
+            let base = frame * step;
+            let mut offset = 0_u64;
+            while offset < window_len {
+                let n = 1024_u64.min(window_len - offset);
+                let slice = audio.read_window(base + offset, n).unwrap();
+                assert_eq!(slice.len(), n as usize);
+                // Verify sample accuracy on the first and last sample of each chunk.
+                for &idx in &[0_usize, slice.len() - 1] {
+                    let sample_idx = (base + offset) as usize + idx;
+                    let expected = (((sample_idx % 2000) as i16 - 1000) * 16) as f32 / 32768.0;
+                    assert!(
+                        (slice[idx] - expected).abs() < 1e-4,
+                        "mismatch at frame {frame} sample {sample_idx}"
+                    );
+                }
+                offset += n;
+            }
+            // Buffer must stay bounded near 2× history even across 8 seconds.
+            assert!(
+                audio.window.len()
+                    <= (u64::from(rate) * WINDOW_HISTORY_SECONDS * 2 + 8192) as usize,
+                "window grew unbounded: {} samples",
+                audio.window.len()
+            );
+        }
+        assert_eq!(
+            audio.seeks, 0,
+            "overlapping forward window reads must not re-seek"
+        );
     }
 }

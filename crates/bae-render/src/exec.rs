@@ -22,6 +22,7 @@
 use std::sync::Arc;
 
 use bae_gpu::{GpuContext, wgpu};
+use bae_model::PrimPath;
 use glam::{DAffine2, DVec2};
 
 use crate::blend::BlendMode;
@@ -271,8 +272,16 @@ pub(crate) struct Executed {
     /// An effect goes on when the frame is rendered again
     /// ([`RenderError::Unfinished`]).
     pub unfinished: bool,
-    /// CPU time encoding each node (by node index), when timed.
-    pub node_times: Vec<std::time::Duration>,
+    /// CPU time encoding each top-level layer, when timed.
+    pub layer_times: Vec<(PrimPath, std::time::Duration)>,
+    /// CPU time spent waiting for GPU/paced submissions (`submitter.wait` /
+    /// `device.poll`), excluded from pure CPU encoding cost so frame timing
+    /// does not double-count GPU time.
+    pub wait: std::time::Duration,
+    /// GPU frame clock started immediately before the frame's first GPU
+    /// submission (after CPU batching and command encoding) so GPU time never
+    /// double-counts CPU work.
+    pub frame_clock: Option<bae_gpu::timer::FrameClock>,
     /// The frame converted into the requested RGBA8 target (when asked for),
     /// recorded in the frame's own submission.
     pub output: Option<crate::OutputTarget>,
@@ -339,13 +348,19 @@ pub(crate) struct TileCache<'a> {
 
 /// Per-node timing of a frame (the Render Time column).
 pub(crate) struct Timing<'a> {
-    /// CPU time per node.
+    /// Composition path being timed (used to tag async GPU timestamp readbacks).
+    pub comp: Option<&'a PrimPath>,
+    /// CPU time per step.
     pub cpu: bool,
-    /// GPU timestamps per node, when the device supports them.
+    /// GPU timestamps per step, when the device supports them.
     pub gpu: Option<&'a mut crate::gpu_timer::GpuTimer>,
     /// Worker renders: leave the GPU to the UI every few milliseconds
     /// ([`submitter`]).
     pub paced: bool,
+    /// Start a [`bae_gpu::timer::FrameClock`] right before the frame's first
+    /// GPU submission so callers can measure pure GPU frame time without
+    /// counting preceding CPU encoding work.
+    pub frame_clock: bool,
 }
 
 /// Executes `graph` and submits it (a large one in parts, [`submitter`]).
@@ -455,17 +470,27 @@ pub(crate) fn execute(
             src.source.prefetch(&src.request);
         }
     }
-    // Work the sources share (vector rasters drawn in one pass), before the
-    // first of them renders.
+    let mut layer_cpu_times: Vec<(PrimPath, std::time::Duration)> = Vec::new();
+    // Work the sources share (vector rasters drawn in one pass, footage decode
+    // batches), before the first of them renders.
     let mut batches = crate::source::FrameBatches::new(gpu.clone());
-    batch_sources(graph, &needed, &mut batches);
+    let batched_owners = batch_sources(graph, &needed, &mut batches, timed, &mut layer_cpu_times);
     // Last: what is drawn comes first.
     for id in graph.ready.iter().filter(|id| !needed[id.index()]) {
         if let NodeKind::Source(src) = &graph.nodes[id.index()].kind {
             src.source.keep_ready(&mut batches, &src.request);
         }
     }
+    let flush_started = (timed && !batched_owners.is_empty()).then(std::time::Instant::now);
     batches.flush(pool);
+    if let Some(flush_started) = flush_started {
+        let owner = match batched_owners.as_slice() {
+            [] => crate::gpu_timer::StepOwner::None,
+            [(layer, _)] => crate::gpu_timer::StepOwner::Layer(layer.clone()),
+            _ => crate::gpu_timer::StepOwner::Composite(batched_owners),
+        };
+        crate::gpu_timer::add_step_time(&mut layer_cpu_times, &owner, flush_started.elapsed());
+    }
     // Composites an effect may overwrite (`writable_effect_layer`): drawn now
     // into a texture of their own, read by nothing but one effect (as a layer
     // it looks at), no cache keeping them. `overwritable` are their content
@@ -529,7 +554,6 @@ pub(crate) fn execute(
     // Per node: its image is not what it will be when the frame is complete.
     let mut late = vec![graph.incomplete || ctx.incomplete; graph.nodes.len()];
     let mut histogram = None;
-    let mut node_times = vec![std::time::Duration::ZERO; if timed { graph.nodes.len() } else { 0 }];
     let drawn: Vec<bool> = (needed.iter().enumerate())
         .map(|(i, needed)| *needed && hits.get(i).is_none_or(Option::is_none))
         .collect();
@@ -575,19 +599,51 @@ pub(crate) fn execute(
     let mut content = vec![None; graph.nodes.len()];
     // Layers missing in what the nodes drew ([`GpuImage::missing`]).
     let mut missing: FxHashMap<usize, Arc<[bae_model::PrimPath]>> = FxHashMap::default();
-    let gpu_timed = gpu_timer
-        .as_deref_mut()
-        .is_some_and(|t| t.begin(steps.len()));
+    let gpu_timed = timing
+        .comp
+        .and_then(|comp| gpu_timer.as_deref_mut().map(|t| t.begin(comp.clone())))
+        .unwrap_or(false);
     let parts = part_readers(graph);
     let effect_parts = effect_part_readers(graph);
     let readers = readers(graph, &parts, &effect_parts);
     let (mut recorded, mut in_parts) = (0, false);
+    let mut wait_time = std::time::Duration::ZERO;
+    let mut frame_clock: Option<bae_gpu::timer::FrameClock> = None;
+    // Open PassStamper span merged across consecutive non-native steps owned by
+    // the same top-level layer: `(layer_path, timestamp_pair, latest_output_texture)`.
+    let mut open_gpu_span: Option<(PrimPath, u32, Option<wgpu::Texture>)> = None;
     for (position, step) in steps.iter().enumerate() {
         let index = step.node;
         let node = &graph.nodes[index];
-        let started = timed.then(std::time::Instant::now);
-        if gpu_timed && let Some(t) = gpu_timer.as_deref() {
-            t.write(&mut encoder, position);
+        let owner = ((timed || gpu_timed) && drawn[index]).then(|| step_owner(graph, step));
+        let started = (timed && drawn[index]).then(std::time::Instant::now);
+        let native_pass_step = matches!(&node.kind, NodeKind::Composite(_) | NodeKind::Fill(_));
+        let mut step_gpu_pair = None;
+        if gpu_timed {
+            let keep_span = !native_pass_step
+                && matches!(
+                    (open_gpu_span.as_ref(), owner.as_ref()),
+                    (Some((open, _, _)), Some(crate::gpu_timer::StepOwner::Layer(layer)))
+                        if open == layer
+                );
+            if !keep_span
+                && let Some((_, pair, out_tex)) = open_gpu_span.take()
+                && let Some(t) = gpu_timer.as_deref()
+            {
+                t.end_step(&mut encoder, pair, out_tex.as_ref());
+            }
+            if !native_pass_step
+                && open_gpu_span.is_none()
+                && let Some(owner_val) = owner.as_ref().filter(|o| !o.is_none())
+                && let Some(t) = gpu_timer.as_deref_mut()
+                && let Some(pair) = t.begin_step(&mut encoder, owner_val.clone())
+            {
+                if let crate::gpu_timer::StepOwner::Layer(layer) = owner_val {
+                    open_gpu_span = Some((layer.clone(), pair, None));
+                } else {
+                    step_gpu_pair = Some(pair);
+                }
+            }
         }
         // What the caches get stays besides.
         if let Some(most) = most {
@@ -604,6 +660,11 @@ pub(crate) fn execute(
             let mut reads = false;
             steps::for_each_read(graph, step, |id| reads |= ctx.dof_waiting[id.index()]);
             if reads {
+                if let Some((_, pair, out_tex)) = open_gpu_span.take()
+                    && let Some(t) = gpu_timer.as_deref()
+                {
+                    t.end_step(&mut encoder, pair, out_tex.as_ref());
+                }
                 ctx.flush_dof(&mut encoder, format);
             }
         }
@@ -713,6 +774,13 @@ pub(crate) fn execute(
                         ctx.blit_atlas(&mut encoder, &atlas, &slots, &outputs);
                         Some((atlas, slots))
                     };
+                    let pass_timer = gpu_timed
+                        .then(|| {
+                            gpu_timer
+                                .as_deref_mut()
+                                .zip(owner.as_ref().filter(|o| !o.is_none()))
+                        })
+                        .flatten();
                     let any = ctx.composite(
                         &mut encoder,
                         node,
@@ -723,6 +791,7 @@ pub(crate) fn execute(
                         &outputs,
                         atlas.as_ref(),
                         below,
+                        pass_timer,
                     )?;
                     if !step.last {
                         begun.insert(index, (target.clone(), any));
@@ -734,7 +803,21 @@ pub(crate) fn execute(
             (NodeKind::Fill(fill), None) => {
                 let target =
                     pool.acquire_target(device, format, node_pixels(node), node.pixel_scale)?;
-                ctx.fill(&mut encoder, node, fill.color, &fill.rect, &target)?;
+                let pass_timer = gpu_timed
+                    .then(|| {
+                        gpu_timer
+                            .as_deref_mut()
+                            .zip(owner.as_ref().filter(|o| !o.is_none()))
+                    })
+                    .flatten();
+                ctx.fill(
+                    &mut encoder,
+                    node,
+                    fill.color,
+                    &fill.rect,
+                    &target,
+                    pass_timer,
+                )?;
                 target
             }
             (NodeKind::Source(src), None) => {
@@ -1336,11 +1419,30 @@ pub(crate) fn execute(
             dropped += gone;
         }
         dropped += std::mem::take(&mut ctx.pyramids);
+        // Track the latest output texture of an open merged layer span, and
+        // close any unmerged step timing + CPU step timing before split waits.
+        if let Some((_, _, out_tex)) = open_gpu_span.as_mut()
+            && let Some(img) = outputs[index].as_ref()
+        {
+            *out_tex = Some(img.texture.clone());
+        }
+        if let (Some(pair), Some(t)) = (step_gpu_pair, gpu_timer.as_deref()) {
+            let out_tex = outputs[index].as_ref().map(|img| &img.texture);
+            t.end_step(&mut encoder, pair, out_tex);
+        }
+        if let (Some(started), Some(owner)) = (started, owner.as_ref()) {
+            crate::gpu_timer::add_step_time(&mut layer_cpu_times, owner, started.elapsed());
+        }
         // A part of an effect is drawn before the next is recorded: what thousands of
         // them read would be there at the same time all the same.
         let part = matches!(&node.kind, NodeKind::Effect(fx) if fx.part.is_some_and(|p| !p.last));
         let wait = may_wait && (part || plan.parts && dropped > plan.budget && left > 0);
         if wait || part || submitter.enough(recorded, left, bytes, passes, paced) {
+            if let Some((_, pair, out_tex)) = open_gpu_span.take()
+                && let Some(t) = gpu_timer.as_deref()
+            {
+                t.end_step(&mut encoder, pair, out_tex.as_ref());
+            }
             let done = std::mem::replace(
                 &mut encoder,
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1348,19 +1450,21 @@ pub(crate) fn execute(
                 }),
             );
             ctx.flush_writes();
+            if timing.frame_clock && frame_clock.is_none() {
+                frame_clock = bae_gpu::timer::FrameClock::start(gpu);
+            }
             submitter.send(gpu, done, std::mem::take(&mut recorded), paced);
             in_parts = true;
         }
         if wait {
+            let wait_started = std::time::Instant::now();
             ctx.pipelines.forget_views(&mut once);
             submitter.wait()?;
             device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(bae_gpu::GpuError::from)?;
+            wait_time += wait_started.elapsed();
             dropped = 0;
-        }
-        if let Some(started) = started {
-            node_times[index] += started.elapsed();
         }
         // Free inputs whose last consumer this was.
         if !drawn[index] {
@@ -1379,22 +1483,23 @@ pub(crate) fn execute(
             }
         });
     }
+    if let Some((_, pair, out_tex)) = open_gpu_span.take()
+        && let Some(t) = gpu_timer.as_deref()
+    {
+        t.end_step(&mut encoder, pair, out_tex.as_ref());
+    }
     if !ctx.dof_batch.is_empty() {
         ctx.flush_dof(&mut encoder, format);
     }
     let draw_calls = ctx.draw_calls;
     let passes = ctx.passes;
     let incomplete = incomplete || ctx.incomplete;
-    if gpu_timed && let Some(t) = gpu_timer.as_deref_mut() {
-        t.write(&mut encoder, steps.len());
-        let owners: Vec<_> = (steps.iter())
-            .map(|step| graph.owners[step.node].clone())
-            .collect();
-        t.finish(&mut encoder, steps.len() + 1, &owners);
-    }
     let image = outputs[graph.output.index()]
         .take()
         .ok_or_else(|| RenderError::Other("graph produced no output".into()))?;
+    if gpu_timed && let Some(t) = gpu_timer.as_deref_mut() {
+        t.finish(&mut encoder, Some(&image.texture), layer_cpu_times.clone());
+    }
     let output = output.map(|out| {
         let incomplete = graph.incomplete || incomplete;
         out.record(device, ctx.pipelines, &mut encoder, &image, incomplete)
@@ -1402,11 +1507,18 @@ pub(crate) fn execute(
     ctx.flush_writes();
     if in_parts {
         submitter.send(gpu, encoder, recorded, paced);
+        let wait_started = std::time::Instant::now();
         submitter.wait()?;
+        wait_time += wait_started.elapsed();
     } else {
         // Parts of a frame that failed.
+        let wait_started = std::time::Instant::now();
         submitter.wait()?;
+        wait_time += wait_started.elapsed();
         gpu.flush_writes();
+        if timing.frame_clock && frame_clock.is_none() {
+            frame_clock = bae_gpu::timer::FrameClock::start(gpu);
+        }
         gpu.queue().submit([encoder.finish()]);
     }
     ctx.pipelines.forget_views(&mut once);
@@ -1432,7 +1544,7 @@ pub(crate) fn execute(
     draw_buffer.buffer = Some(ctx.buffers);
     draw_buffer.dof = Some(ctx.dof_records.into_buffer());
     if gpu_timed && let Some(t) = gpu_timer {
-        t.submitted();
+        t.submitted(device, gpu.queue(), gpu.queue().get_timestamp_period());
     }
     if !graph.incomplete
         && !incomplete
@@ -1457,11 +1569,36 @@ pub(crate) fn execute(
         passes,
         incomplete,
         unfinished,
-        node_times,
+        layer_times: layer_cpu_times,
+        wait: wait_time,
+        frame_clock,
         output,
         histogram,
         overwritable,
     })
+}
+
+/// Resolves which top-level layer(s) own `step` for CPU and GPU timing.
+fn step_owner(graph: &RenderGraph, step: &steps::Step) -> crate::gpu_timer::StepOwner {
+    if let Some(layer) = &graph.owners[step.node] {
+        return crate::gpu_timer::StepOwner::Layer(layer.clone());
+    }
+    if let NodeKind::Composite(c) = &graph.nodes[step.node].kind {
+        let mut weights: Vec<(PrimPath, u64)> = Vec::new();
+        for op in &c.ops[step.ops.clone()] {
+            let area = u64::from(op.bounds.width().max(1)) * u64::from(op.bounds.height().max(1));
+            match weights.iter_mut().find(|(l, _)| *l == op.layer) {
+                Some((_, w)) => *w = w.saturating_add(area),
+                None => weights.push((op.layer.clone(), area)),
+            }
+        }
+        return match weights.len() {
+            0 => crate::gpu_timer::StepOwner::None,
+            1 => crate::gpu_timer::StepOwner::Layer(weights.pop().unwrap().0),
+            _ => crate::gpu_timer::StepOwner::Composite(weights),
+        };
+    }
+    crate::gpu_timer::StepOwner::None
 }
 
 /// For each node read by nothing but one composite with more than one op,
@@ -1504,11 +1641,37 @@ fn passed_on(graph: &RenderGraph, candidates: &[bool]) -> Vec<Option<usize>> {
 /// plug-in's effect is a group of its own: vector rasters drawn beside others come out a step
 /// apart in a pixel or two, and a plug-in may make a brush stroke of that. So its frame is
 /// the same whether others are drawn ahead with it or not, and whatever else the comp has.
-fn batch_sources(graph: &RenderGraph, needed: &[bool], batches: &mut crate::source::FrameBatches) {
+fn batch_sources(
+    graph: &RenderGraph,
+    needed: &[bool],
+    batches: &mut crate::source::FrameBatches,
+    timed: bool,
+    layer_cpu_times: &mut Vec<(PrimPath, std::time::Duration)>,
+) -> Vec<(PrimPath, u64)> {
     let mut done: Vec<bool> = needed.iter().map(|needed| !needed).collect();
-    let batch = |i: usize, batches: &mut crate::source::FrameBatches| {
+    let mut batched_owners: Vec<(PrimPath, u64)> = Vec::new();
+    let mut batch = |i: usize, batches: &mut crate::source::FrameBatches| {
         if let NodeKind::Source(src) = &graph.nodes[i].kind {
+            let started = timed.then(std::time::Instant::now);
             src.source.batch(batches, &src.request);
+            let touched = batches.take_touched();
+            if let Some(owner) = &graph.owners[i] {
+                if let Some(started) = started {
+                    crate::gpu_timer::add_step_time(
+                        layer_cpu_times,
+                        &crate::gpu_timer::StepOwner::Layer(owner.clone()),
+                        started.elapsed(),
+                    );
+                }
+                if touched {
+                    let area = u64::from(src.request.roi.width().max(1))
+                        * u64::from(src.request.roi.height().max(1));
+                    match batched_owners.iter_mut().find(|(l, _)| l == owner) {
+                        Some((_, w)) => *w = w.saturating_add(area),
+                        None => batched_owners.push((owner.clone(), area)),
+                    }
+                }
+            }
         }
     };
     let mut group = Vec::new();
@@ -1550,6 +1713,7 @@ fn batch_sources(graph: &RenderGraph, needed: &[bool], batches: &mut crate::sour
     for i in (0..done.len()).filter(|i| !done[*i]) {
         batch(i, batches);
     }
+    batched_owners
 }
 
 /// Nodes whose only reader in the graph is one effect reading them as a
@@ -2109,6 +2273,10 @@ impl ExecCtx<'_> {
         outputs: &[Option<GpuImage>],
         atlas: Option<&ShadowAtlas>,
         below: Below,
+        mut pass_timer: Option<(
+            &mut crate::gpu_timer::GpuTimer,
+            &crate::gpu_timer::StepOwner,
+        )>,
     ) -> Result<bool, RenderError> {
         let device = self.gpu.device();
         let tsize = target.texture_size();
@@ -2466,6 +2634,9 @@ impl ExecCtx<'_> {
                     },
                 );
             }
+            let timestamp_writes = pass_timer
+                .as_mut()
+                .and_then(|(t, owner)| t.render_pass_writes((*owner).clone()));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bae-render.composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2478,7 +2649,7 @@ impl ExecCtx<'_> {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2625,6 +2796,10 @@ impl ExecCtx<'_> {
         color: [f32; 4],
         rect: &crate::geom::Rect,
         target: &GpuImage,
+        mut pass_timer: Option<(
+            &mut crate::gpu_timer::GpuTimer,
+            &crate::gpu_timer::StepOwner,
+        )>,
     ) -> Result<(), RenderError> {
         let device = self.gpu.device();
         let tsize = target.texture_size();
@@ -2638,6 +2813,9 @@ impl ExecCtx<'_> {
         data.mode = [BlendMode::Normal.index(), 0, 0, 0];
         self.reserve(1, 0, 0);
         let first = self.write_draws(&[data]);
+        let timestamp_writes = pass_timer
+            .as_mut()
+            .and_then(|(t, owner)| t.render_pass_writes((*owner).clone()));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("bae-render.fill"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2650,7 +2828,7 @@ impl ExecCtx<'_> {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });

@@ -179,6 +179,18 @@ pub struct AnimEvaluator {
     told: bool,
     /// The layer that is converted gets no picture: that costs.
     bare: bool,
+    /// Collect per-layer motion-blur shutter eval and layer-prep timings.
+    measure_layer_times: bool,
+    /// Total motion-blur shutter evaluation duration for the last top-level conversion.
+    last_shutter_eval_time: std::time::Duration,
+    /// Number of motion-blur shutter samples evaluated for the last top-level conversion.
+    last_shutter_samples: u32,
+    /// Per-layer accumulated shutter evaluation durations for the last top-level conversion.
+    last_shutter_layer_times: Vec<(PrimPath, std::time::Duration)>,
+    /// Total per-layer conversion/prep duration (audio waveform, content) for the last conversion.
+    last_prep_time: std::time::Duration,
+    /// Per-layer conversion/prep durations for the last top-level conversion.
+    last_prep_layer_times: Vec<(PrimPath, std::time::Duration)>,
 }
 
 /// Which layers of `comp` an effect needs that reads its layer `path`: that one, its matte, those
@@ -256,6 +268,12 @@ impl AnimEvaluator {
             needed: None,
             told: false,
             bare: false,
+            measure_layer_times: false,
+            last_shutter_eval_time: std::time::Duration::ZERO,
+            last_shutter_samples: 0,
+            last_shutter_layer_times: Vec::new(),
+            last_prep_time: std::time::Duration::ZERO,
+            last_prep_layer_times: Vec::new(),
         }
     }
 
@@ -273,6 +291,36 @@ impl AnimEvaluator {
         let out = self.evaluate_beyond(stage, comp, time, layer);
         self.told = false;
         out
+    }
+
+    /// Enables or disables per-layer shutter eval and prep timing collection.
+    pub fn set_measure_layer_times(&mut self, on: bool) {
+        self.measure_layer_times = on;
+    }
+
+    /// Total motion-blur shutter evaluation time for the most recent top-level conversion.
+    pub fn last_shutter_eval_time(&self) -> std::time::Duration {
+        self.last_shutter_eval_time
+    }
+
+    /// Number of motion-blur shutter samples evaluated for the most recent top-level conversion.
+    pub fn last_shutter_samples(&self) -> u32 {
+        self.last_shutter_samples
+    }
+
+    /// Per-layer motion-blur shutter evaluation times from the most recent top-level conversion.
+    pub fn last_shutter_layer_times(&self) -> &[(PrimPath, std::time::Duration)] {
+        &self.last_shutter_layer_times
+    }
+
+    /// Total layer conversion/prep time (audio effects, content) for the most recent conversion.
+    pub fn last_prep_time(&self) -> std::time::Duration {
+        self.last_prep_time
+    }
+
+    /// Per-layer conversion/prep times from the most recent top-level conversion.
+    pub fn last_prep_layer_times(&self) -> &[(PrimPath, std::time::Duration)] {
+        &self.last_prep_layer_times
     }
 
     /// Uses `assets` to find footage files.
@@ -544,6 +592,13 @@ impl AnimEvaluator {
         {
             preview.begin(stage, ec);
         }
+        if depth == 0 {
+            self.last_shutter_eval_time = std::time::Duration::ZERO;
+            self.last_shutter_samples = 0;
+            self.last_shutter_layer_times.clear();
+            self.last_prep_time = std::time::Duration::ZERO;
+            self.last_prep_layer_times.clear();
+        }
         if depth == 0 && self.fonts != font_revision() {
             self.fonts = font_revision();
             self.customs.clear();
@@ -582,7 +637,7 @@ impl AnimEvaluator {
             !read.any(|(l, needed)| *needed && (moves(l) || masks(l)))
         });
         let shutter = switches.shutter.as_deref().filter(|_| !still);
-        let moving = self.motion_samples(stage, ec, instance, shutter)?;
+        let moving = self.motion_samples(stage, ec, depth, instance, shutter)?;
         let (blur, mut mask_motion, mut inside) = (moving.blur, moving.masks, moving.inside);
         let mut contents = moving.contents;
         let mut samples = match blur {
@@ -617,7 +672,15 @@ impl AnimEvaluator {
                 rc.layers.push(out);
                 continue;
             }
+            let layer_started = (depth == 0).then(std::time::Instant::now);
             let mut out = self.layer(stage, ec, layer, depth, passed)?;
+            if let Some(started) = layer_started {
+                let took = started.elapsed();
+                self.last_prep_time += took;
+                if self.measure_layer_times && !took.is_zero() {
+                    self.last_prep_layer_times.push((layer.path.clone(), took));
+                }
+            }
             if let Some(s) = samples.get_mut(i) {
                 out.motion_samples = std::mem::take(s).into();
             }
@@ -695,6 +758,7 @@ impl AnimEvaluator {
         &mut self,
         stage: &Stage,
         ec: &EvaluatedComp,
+        depth: usize,
         instance: &[(&PrimPath, Time)],
         times: Option<&[Time]>,
     ) -> Result<Moving, RenderError> {
@@ -724,6 +788,66 @@ impl AnimEvaluator {
                     .collect()
             })
             .collect();
+        // Determine the minimal set of layers that actually participate in
+        // motion-blur shutter samples (blurred layers, blurred masks, collapsed
+        // blurred pre-comps, cameras/lights, plus their transitive parents,
+        // track mattes, and expression dependencies). Non-participating layers
+        // reuse their center-frame evaluation instead of re-evaluating heavy
+        // expressions 16× per frame unnecessarily.
+        let mut needed: Vec<bool> = ec
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                blurred(l)
+                    || carries[i]
+                    || opens[i]
+                    || !mask_paths[i].is_empty()
+                    || matches!(l.kind, LayerKind::Camera | LayerKind::Light)
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for i in 0..ec.layers.len() {
+                if !needed[i] {
+                    continue;
+                }
+                let l = &ec.layers[i];
+                for dep_idx in [l.parent, l.track_matte_layer].into_iter().flatten() {
+                    if dep_idx < needed.len() && !needed[dep_idx] {
+                        needed[dep_idx] = true;
+                        changed = true;
+                    }
+                }
+                for dep_path in &l.depends_on {
+                    if let Some(j) = ec.layers.iter().position(|other| &other.path == dep_path)
+                        && !needed[j]
+                    {
+                        needed[j] = true;
+                        changed = true;
+                    }
+                }
+                for read in &l.read_precomps {
+                    if let Some(j) = ec.layers.iter().position(|other| other.path == read.layer)
+                        && !needed[j]
+                    {
+                        needed[j] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let reuse_template: Option<Vec<Option<EvaluatedLayer>>> =
+            needed.iter().any(|&n| !n).then(|| {
+                ec.layers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| (!needed[i]).then(|| l.clone()))
+                    .collect()
+            });
         let mut layers: Vec<Vec<LayerSample>> = vec![Vec::new(); ec.layers.len()];
         // (`None`: as in the frame.)
         let mut contents: Vec<Vec<Option<LayerContent>>> = vec![Vec::new(); ec.layers.len()];
@@ -731,12 +855,34 @@ impl AnimEvaluator {
         let mut said = vec![None; ec.layers.len()];
         let mut cameras = Vec::with_capacity(times.len());
         let mut lights = Vec::with_capacity(times.len());
+        let shutter_started = (depth == 0).then(std::time::Instant::now);
+        let measure_shutter = depth == 0 && self.measure_layer_times;
+        let mut sample_times = Vec::new();
+        let mut acc_shutter_times: Vec<std::time::Duration> = if measure_shutter {
+            vec![std::time::Duration::ZERO; ec.layers.len()]
+        } else {
+            Vec::new()
+        };
         for &t in times {
             // Each child samples its own shutter when converted.
             let reads = self.frame_reads.as_mut();
             let at = (self.inner)
-                .evaluate_shutter(stage, &ec.path, (t, ec.time), instance, &ec.outer, reads)
+                .evaluate_shutter_selective(
+                    stage,
+                    &ec.path,
+                    (t, ec.time),
+                    instance,
+                    &ec.outer,
+                    reads,
+                    reuse_template.clone(),
+                    measure_shutter.then_some(&mut sample_times),
+                )
                 .map_err(|e| RenderError::Other(format!("{}: {e}", ec.path)))?;
+            if measure_shutter {
+                for (acc, took) in acc_shutter_times.iter_mut().zip(&sample_times) {
+                    *acc += *took;
+                }
+            }
             if at.layers.len() != ec.layers.len() {
                 self.warn(format!(
                     "{}: layers changed between motion-blur samples",
@@ -811,6 +957,19 @@ impl AnimEvaluator {
                     let s = changed.as_ref().unwrap_or(s);
                     contents[i].push((!same_drawing(l, s)).then(|| drawn(s)));
                 }
+            }
+        }
+        if let Some(started) = shutter_started {
+            self.last_shutter_eval_time = started.elapsed();
+            self.last_shutter_samples = times.len() as u32;
+            if measure_shutter {
+                self.last_shutter_layer_times = ec
+                    .layers
+                    .iter()
+                    .zip(acc_shutter_times)
+                    .filter(|(_, d)| !d.is_zero())
+                    .map(|(l, d)| (l.path.clone(), d))
+                    .collect();
             }
         }
         // Masks that do not move within the shutter draw once.

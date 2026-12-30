@@ -1,7 +1,8 @@
 //! Display-ready preview frames in system memory. Transfers run on playback
 //! workers. The timeline and the UI thread only look up keys and show textures.
 
-use super::{Picture, Slot, Spares};
+use super::{Picture, RenderTiming, Slot, Spares};
+use crate::frame_cost::{EvalBreakdown, LayerEvalTiming};
 use bae_gpu::transfer::{self, ImageData, TextureRegion};
 use bae_gpu::{GpuContext, GpuError, viewport::ViewportTextureRegistry, wgpu};
 use bae_render::{GpuImage, IRect, ImageAlpha, OutputTarget};
@@ -65,11 +66,15 @@ impl Drop for Pixels {
 
 pub(super) struct RamFrame {
     pub(super) pixels: Pixels,
+    comp: bae_model::PrimPath,
     rect: IRect,
     errors: Vec<bae_anim::AttrError>,
     channels: Option<Arc<crate::gpu_preview::ChannelFrame>>,
     // Scopes sample the working-space image before the display transform.
     working: Option<(ImageData, ImageAlpha, f64, IRect)>,
+    eval_breakdown: EvalBreakdown,
+    eval_layer_times: Arc<[LayerEvalTiming]>,
+    render_timing: Arc<RenderTiming>,
 }
 
 /// Returned by the cache worker for a later frame. Idle staging is charged
@@ -176,10 +181,14 @@ impl Pending {
         Ok((
             frame.map(|(pixels, working)| RamFrame {
                 pixels: Pixels::new(pixels),
+                comp: slot.comp.clone(),
                 rect: slot.rect,
                 errors: slot.errors.clone(),
                 channels: slot.channels.clone(),
                 working,
+                eval_breakdown: slot.eval_breakdown,
+                eval_layer_times: slot.eval_layer_times.clone(),
+                render_timing: slot.render_timing.clone(),
             }),
             buffers,
         ))
@@ -198,10 +207,14 @@ impl RamFrame {
                 bytes_per_row: width * 4,
                 data,
             }),
+            comp: slot.comp.clone(),
             rect: slot.rect,
             errors: slot.errors.clone(),
             channels: None,
             working: None,
+            eval_breakdown: slot.eval_breakdown,
+            eval_layer_times: slot.eval_layer_times.clone(),
+            render_timing: slot.render_timing.clone(),
         }
     }
 
@@ -220,9 +233,12 @@ impl RamFrame {
     /// The frame at `time`, uploaded as `picture`.
     pub(super) fn slot(&self, time: bae_model::Time, picture: Arc<Picture>) -> Arc<Slot> {
         Arc::new(Slot {
+            comp: self.comp.clone(),
             time,
             errors: self.errors.clone(),
             same_as: None,
+            eval_breakdown: self.eval_breakdown,
+            eval_layer_times: self.eval_layer_times.clone(),
             picture,
         })
     }
@@ -295,6 +311,7 @@ impl RamFrame {
             target: Some(target),
             spares: spares.clone(),
             content_key: 0,
+            render_timing: self.render_timing.clone(),
         };
         let slot = self.slot(time, Arc::new(picture));
         registry

@@ -58,7 +58,16 @@ fn prop_line(
         }
         let (r, _) = ui.allocate_exact_size(vec2(96.0, 18.0), Sense::hover());
         widgets::clipped_text(ui.painter(), pos2(r.left(), r.center().y), label, theme::body(), color::TEXT, r.width());
-        let value = common::shown_value(eval.get(cx.stage), stage, session, path, attr, now);
+        let value = common::shown_panel_value(
+            cx.resources,
+            eval.get(cx.stage),
+            stage,
+            session,
+            path,
+            attr,
+            now,
+            Some(ui.ctx()),
+        );
         if let Some(v) = value {
             let id = ui.id().with(("prop", path.as_str(), attr));
             let under = common::under_expression(stage, path, attr, now, &v);
@@ -305,7 +314,16 @@ fn prop_row(
                 common::chain_switch(ui, cx, r, &paths, attr, now, tr(label));
             }
             common::goto(ui, left + PROP_VALUE);
-            let value = common::shown_value(eval.get(cx.stage), stage, session, path, attr, now);
+            let value = common::shown_panel_value(
+                cx.resources,
+                eval.get(cx.stage),
+                stage,
+                session,
+                path,
+                attr,
+                now,
+                Some(ui.ctx()),
+            );
             if let Some(v) = value {
                 let id = ui.id().with(("prop", path.as_str(), attr));
                 let under = common::under_expression(stage, path, attr, now, &v);
@@ -1012,6 +1030,7 @@ fn preview_form(ui: &mut Ui, session: &SharedSession, info: Option<&query::CompI
         }
     });
     ui.add_space(4.0);
+    widgets::checkbox(ui, &mut o.auto_drop_frames, tr("Auto Drop Frames"));
     widgets::checkbox(ui, &mut o.fullscreen, tr("Full Screen"));
     ui.add_space(6.0);
     ui.label(tr("On ({shortcut}) Stop:").replace("{shortcut}", tr(shortcut.name())));
@@ -1047,6 +1066,7 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("Play From", "播放自"),
     ("Start of Range", "范围开头"),
     ("Skip", "跳过"),
+    ("Auto Drop Frames", "自动丢帧"),
     ("Full Screen", "全屏"),
     ("On ({shortcut}) Stop:", "点击 ({shortcut}) 停止："),
     ("Numpad 0", "数字小键盘 0"),

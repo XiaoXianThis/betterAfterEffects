@@ -1,4 +1,5 @@
 //! Sample the chosen layer for the two audio-driven Generate effects.
+use crate::audio::sample_to_time;
 use crate::item_sound::ItemSound;
 use crate::{AudioSource, FileAudio, MediaError};
 use bae_anim::LayerTiming;

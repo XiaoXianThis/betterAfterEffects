@@ -25,6 +25,21 @@ fn indent(cols: &Cols, depth: usize) -> f32 {
     (name + depth as f32 * 14.0).min(most)
 }
 
+/// Formats a per-layer Render Time cell without rounding non-zero sub-10µs
+/// durations to a misleading `0.00 ms`.
+fn format_layer_render_time(d: std::time::Duration) -> String {
+    let unit = tr("ms");
+    if d.is_zero() {
+        return format!("0.00 {unit}");
+    }
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 0.01 {
+        format!("< 0.01 {unit}")
+    } else {
+        format!("{ms:.2} {unit}")
+    }
+}
+
 /// AE's name of a layer switch, for screen readers.
 pub(super) fn switch_name(icon: Icon) -> &'static str {
     match icon {
@@ -703,19 +718,52 @@ impl TimelinePanel {
                     }
                 }
                 if cols.on_screen(Column::RenderTime) {
-                    let elapsed = session.lock().layer_times.get(layer).copied();
-                    let text = elapsed.map_or_else(
-                        || "—".into(),
-                        |d| format!("{:.2} {}", d.as_secs_f64() * 1000.0, tr("ms")),
-                    );
+                    let (elapsed, breakdown, frame_total) = {
+                        let s = session.lock();
+                        (
+                            s.layer_times.get(layer).copied(),
+                            s.layer_timing_breakdowns.get(layer).copied(),
+                            s.frame_render_time,
+                        )
+                    };
+                    let text = elapsed.map_or_else(|| "—".into(), format_layer_render_time);
+                    let cell = cols.cell(Column::RenderTime, rect);
+                    let rt_resp = if elapsed.is_some() {
+                        let r = ui
+                            .interact(cell, rid("render_time"), Sense::click())
+                            .labeled_value(egui::WidgetType::Button, tr("Render Time"), &text)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if r.hovered() {
+                            ui.painter().rect_filled(cell.shrink(1.0), 3.0, color::ROW);
+                        }
+                        Some(r)
+                    } else {
+                        None
+                    };
                     widgets::clipped_text(
                         ui.painter(),
                         pos2(l + cols.x(Column::RenderTime) + 3.0, cy),
                         &text,
                         theme::small(),
-                        color::TEXT,
+                        if rt_resp.as_ref().is_some_and(egui::Response::hovered) {
+                            color::TEXT_STRONG
+                        } else {
+                            color::TEXT
+                        },
                         cols.width(Column::RenderTime) - 6.0,
                     );
+                    if let (Some(elapsed), Some(resp)) = (elapsed, rt_resp.as_ref()) {
+                        let layer_name = query::display_name_of(stage, layer);
+                        timing_popover::show_layer_breakdown(
+                            ui,
+                            resp,
+                            layer,
+                            &layer_name,
+                            frame_total,
+                            elapsed,
+                            breakdown,
+                        );
+                    }
                 }
                 #[cfg(test)]
                 self.last_in_out.push((
@@ -1486,8 +1534,16 @@ impl TimelinePanel {
             });
         }
         // Value.
-        let eval = self.eval.get(cx.stage);
-        let value = common::shown_value(eval, stage, session, path, attr, now);
+        let value = common::shown_panel_value(
+            cx.resources,
+            self.eval.get(cx.stage),
+            stage,
+            session,
+            path,
+            attr,
+            now,
+            Some(ui.ctx()),
+        );
         if let Some(media) = &media {
             let vr = Rect::from_min_max(
                 pos2(l + cols.x(Column::Switches), rect.top()),
@@ -2375,4 +2431,26 @@ fn group_range(stage: &Stage, layer: &PrimPath, anchor: &str, id: &str) -> Optio
             .map(|p| format!("{layer}#{p}"))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod layer_render_time_tests {
+    use super::*;
+
+    #[test]
+    fn layer_render_time_formatting_distinguishes_nonzero_sub_10us() {
+        let unit = tr("ms");
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::ZERO),
+            format!("0.00 {unit}")
+        );
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::from_micros(4)),
+            format!("< 0.01 {unit}")
+        );
+        assert_eq!(
+            format_layer_render_time(std::time::Duration::from_micros(1250)),
+            format!("1.25 {unit}")
+        );
+    }
 }

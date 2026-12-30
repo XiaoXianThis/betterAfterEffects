@@ -18,6 +18,26 @@ fn render_time_color(a: theme::Appearance) -> egui::Color32 {
         theme::Appearance::Darkest | theme::Appearance::Dark => RENDER_TIME,
     }
 }
+
+/// Formats the Timeline footer's Frame Render Time without truncating sub-ms
+/// durations to `0 ms`.
+fn format_frame_render_time(render_time: Option<std::time::Duration>) -> String {
+    let unit = tr("ms");
+    let Some(d) = render_time else {
+        return format!("0 {unit}");
+    };
+    if d.is_zero() {
+        return format!("0 {unit}");
+    }
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 0.05 {
+        format!("< 0.1 {unit}")
+    } else if ms < 100.0 {
+        format!("{ms:.1} {unit}")
+    } else {
+        format!("{ms:.0} {unit}")
+    }
+}
 /// The ruler's ticks.
 const TICK: egui::Color32 = egui::Color32::from_rgb(0x5f, 0x5f, 0x5f);
 
@@ -114,8 +134,8 @@ impl TimelinePanel {
         colrow: Rect,
         cols: &Cols,
         axis: &TimeAxis,
-        now: Time,
-    ) {
+        mut now: Time,
+    ) -> Time {
         let p = ui.painter().clone();
         let show_both = crate::prefs::current(cx.resources)
             .bool("appearance.show_both_timecode_and_frames_in_timeline");
@@ -126,18 +146,21 @@ impl TimelinePanel {
             .and_then(|v| query::static_value(&v, "time_display"))
             .is_some_and(|v| v.as_str() == Some("frames"));
         let start_frame = info.frame_rate.time_to_frame(info.display_start);
-        let frames = widgets::TimeFormat {
-            fps: info.frame_rate.as_f64(),
-            display: widgets::TimeDisplay::Frames { start: 0 },
-            drop_frame: false,
-        }
-        .format(common::frame_of(info, now + info.display_start));
-        let tc_text = common::timecode(info, now);
-        let (primary, alternate) = if frames_first {
-            (frames, tc_text)
-        } else {
-            (tc_text, frames)
+        let format_time = |t: Time| {
+            let frames = widgets::TimeFormat {
+                fps: info.frame_rate.as_f64(),
+                display: widgets::TimeDisplay::Frames { start: 0 },
+                drop_frame: false,
+            }
+            .format(common::frame_of(info, t + info.display_start));
+            let tc_text = common::timecode(info, t);
+            if frames_first {
+                (frames, tc_text)
+            } else {
+                (tc_text, frames)
+            }
         };
+        let (initial_primary, _) = format_time(now);
         // AE 26: the time in blue, 15 pt, the frames under it in dark blue.
         let tc = Rect::from_min_size(head.min + vec2(13.0, 0.0), vec2(84.0, head.height() - 1.0));
         // AE: a click on the time makes it a field; Enter goes to the typed
@@ -152,26 +175,14 @@ impl TimelinePanel {
                     let mut s = session.lock();
                     s.stop();
                     s.set_time(info, info.frame_rate.frame_to_time(frame));
+                    let updated = s.time(&info.path);
+                    if updated != now {
+                        now = updated;
+                        ui.ctx().request_repaint();
+                    }
                 }
                 self.time_edit = None;
             }
-        } else {
-            p.text(
-                pos2(tc.left(), head.top() + if show_both { 7.5 } else { 15.0 }),
-                Align2::LEFT_CENTER,
-                &primary,
-                theme::font(15.0),
-                color::ACCENT,
-            );
-        }
-        if show_both {
-            p.text(
-                pos2(tc.left() - 2.0, head.top() + 22.0),
-                Align2::LEFT_CENTER,
-                format!("{alternate} ({:.2} fps)", info.frame_rate.as_f64()),
-                theme::small(),
-                color::ACCENT_DARK,
-            );
         }
         // The line under the header.
         p.hline(
@@ -182,22 +193,34 @@ impl TimelinePanel {
         if self.time_edit.is_none() {
             let tresp = ui
                 .interact(tc, ui.id().with("cti_scrub"), Sense::click_and_drag())
-                .labeled_value(egui::WidgetType::DragValue, tr("Current Time"), &primary);
+                .labeled_value(
+                    egui::WidgetType::DragValue,
+                    tr("Current Time"),
+                    &initial_primary,
+                );
             // A click or an accessibility focus opens it for typing.
             if tresp.clicked() || bae_ui::a11y::focus_requested(&tresp) {
-                self.time_edit = Some(primary.clone());
+                self.time_edit = Some(initial_primary);
                 ui.data_mut(|d| d.remove::<bool>(ui.id().with("time_edit")));
             }
             if tresp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
             if tresp.dragged_by(egui::PointerButton::Primary) {
+                let mut s = session.lock();
+                s.cti_scrubbing = true;
                 let frames = (tresp.drag_delta().x / 3.0).round() as i64;
                 if frames != 0 {
-                    let mut s = session.lock();
                     s.stop();
                     s.set_time(info, now + Time(info.frame_duration().0 * frames));
+                    let updated = s.time(&info.path);
+                    if updated != now {
+                        now = updated;
+                        ui.ctx().request_repaint();
+                    }
                 }
+            } else if tresp.drag_stopped_by(egui::PointerButton::Primary) {
+                session.lock().cti_scrubbing = false;
             }
         }
 
@@ -632,6 +655,95 @@ impl TimelinePanel {
                 );
             }
         }
+        // Interaction: the ruler (CTI), beside the work area bar too, then the bar over it.
+        // Process pointer input BEFORE painting the CTI so the playhead and timecode
+        // follow the cursor on the very same frame with zero drag-threshold deadzone.
+        let ruler_resp = ui
+            .interact(
+                Rect::from_min_max(
+                    pos2(ruler.left(), nav.bottom() + 1.0),
+                    pos2(ruler.right(), wa.bottom()),
+                ),
+                ui.id().with("ruler"),
+                Sense::click_and_drag(),
+            )
+            .labeled(egui::WidgetType::Slider, tr("Time Ruler"));
+        #[cfg(test)]
+        {
+            self.last_work_area = Some(wa);
+        }
+        self.work_area_ui(ui, cx, session, info, wa, (ws, we));
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let other_ruler_drag = matches!(
+            self.drag,
+            Some(Drag::WorkArea { .. } | Drag::Marker { .. } | Drag::MarkerFromBin)
+        );
+        let ruler_pressed =
+            !other_ruler_drag && ruler_resp.is_pointer_button_down_on() && primary_down;
+        let cti_continuing = matches!(self.drag, Some(Drag::Cti)) && primary_down;
+        let ruler_active = !other_ruler_drag
+            && (ruler_resp.clicked()
+                || ruler_resp.dragged_by(egui::PointerButton::Primary)
+                || ruler_pressed
+                || cti_continuing);
+        let ruler_pos = ruler_resp.interact_pointer_pos().or_else(|| {
+            cti_continuing
+                .then(|| ui.input(|i| i.pointer.interact_pos()))
+                .flatten()
+        });
+        if ruler_active && let Some(pos) = ruler_pos {
+            let sound = ui.input(|i| i.modifiers.command);
+            if sound {
+                session.retry_audio();
+            }
+            let mut t = axis.t(pos.x);
+            // Shift: snap to keyframes, markers, in / out points and the work
+            // area (AE).
+            if ui.input(|i| i.modifiers.shift) {
+                let current = session.lock().time(&info.path);
+                // The targets start with the current time: the CTI itself.
+                let targets: Vec<Time> =
+                    super::layer_bar::bar_targets(cx.stage, info, current, &[])
+                        .into_iter()
+                        .skip(1)
+                        .collect();
+                let tol = Time((f64::from(super::layer_bar::SNAP_PX) * axis.per_point()) as i64);
+                if let Some(snap) = crate::graph::snap_to(t, &targets, tol) {
+                    t = snap;
+                }
+            }
+            let mut s = session.lock();
+            if !self.display.live
+                && (ruler_resp.dragged_by(egui::PointerButton::Primary)
+                    || ruler_pressed
+                    || cti_continuing)
+                && s.held_viewer_time.is_none()
+            {
+                s.held_viewer_time = Some((info.path.clone(), s.time(&info.path)));
+            }
+            s.scrub_to(cx, info, t, sound);
+            if primary_down {
+                s.cti_scrubbing = true;
+                self.drag = Some(Drag::Cti);
+            }
+            let updated = s.time(&info.path);
+            if updated != now {
+                now = updated;
+                // Wake the viewer (drawn earlier in the same frame) immediately.
+                ui.ctx().request_repaint();
+            }
+        }
+        if ruler_resp.drag_stopped_by(egui::PointerButton::Primary)
+            || (matches!(self.drag, Some(Drag::Cti)) && !primary_down)
+        {
+            let mut s = session.lock();
+            s.held_viewer_time = None;
+            s.cti_scrubbing = false;
+            if ruler_resp.drag_stopped_by(egui::PointerButton::Primary) {
+                s.stop();
+            }
+            self.drag = None;
+        }
         // CTI handle on the ruler; its line runs down through the work area.
         let x = axis.x(now);
         let handle_bottom = head.top() + 30.0;
@@ -651,80 +763,32 @@ impl TimelinePanel {
             handle_bottom - 6.0..=ruler.bottom(),
             Stroke::new(1.0, color::PLAYHEAD),
         );
-
-        // Interaction: the ruler (CTI, `follow_ruler`), beside the work area bar too, then
-        // the bar over it.
-        ui.interact(
-            Rect::from_min_max(
-                pos2(ruler.left(), nav.bottom() + 1.0),
-                pos2(ruler.right(), wa.bottom()),
-            ),
-            ui.id().with("ruler"),
-            Sense::click_and_drag(),
-        )
-        .labeled(egui::WidgetType::Slider, tr("Time Ruler"));
-        #[cfg(test)]
-        {
-            self.last_work_area = Some(wa);
-        }
-        self.work_area_ui(ui, cx, session, info, wa, (ws, we));
         // Comp markers on the work area row, the marker bin right of it (AE);
         // drawn last, so they take the clicks.
         let strip = Rect::from_x_y_ranges(ruler.left()..=head.right(), wa.y_range());
         self.comp_markers_ui(ui, cx, session, info, axis, strip);
-    }
-
-    /// The time indicator goes where the ruler is clicked or dragged. Called before
-    /// anything of the panel is drawn, so that it is under the hand in this picture and
-    /// not in the next.
-    pub(super) fn follow_ruler(
-        &mut self,
-        ui: &Ui,
-        cx: &PanelContext<'_>,
-        session: &SharedSession,
-        info: &CompInfo,
-        axis: &TimeAxis,
-    ) {
-        let Some(ruler_resp) = ui.ctx().read_response(ui.id().with("ruler")) else {
-            return;
-        };
-        if (ruler_resp.clicked() || ruler_resp.dragged_by(egui::PointerButton::Primary))
-            && let Some(pos) = ruler_resp.interact_pointer_pos()
-        {
-            let sound = ui.input(|i| i.modifiers.command);
-            if sound {
-                session.retry_audio();
-            }
-            let mut t = axis.t(pos.x);
-            // Shift: snap to keyframes, markers, in / out points and the work
-            // area (AE).
-            if ui.input(|i| i.modifiers.shift) {
-                let now = session.lock().time(&info.path);
-                // The targets start with the current time: the CTI itself.
-                let targets: Vec<Time> = super::layer_bar::bar_targets(cx.stage, info, now, &[])
-                    .into_iter()
-                    .skip(1)
-                    .collect();
-                let tol = Time((f64::from(super::layer_bar::SNAP_PX) * axis.per_point()) as i64);
-                if let Some(snap) = crate::graph::snap_to(t, &targets, tol) {
-                    t = snap;
-                }
-            }
-            let mut s = session.lock();
-            if !self.display.live
-                && ruler_resp.dragged_by(egui::PointerButton::Primary)
-                && s.held_viewer_time.is_none()
-            {
-                s.held_viewer_time = Some((info.path.clone(), s.time(&info.path)));
-            }
-            s.scrub_to(cx, info, t, sound);
-            self.drag = Some(Drag::Cti);
+        // Paint the header timecode after ruler interaction so it stays in sync
+        // with the playhead on the same frame.
+        let (primary, alternate) = format_time(now);
+        if self.time_edit.is_none() {
+            p.text(
+                pos2(tc.left(), head.top() + if show_both { 7.5 } else { 15.0 }),
+                Align2::LEFT_CENTER,
+                &primary,
+                theme::font(15.0),
+                color::ACCENT,
+            );
         }
-        if ruler_resp.drag_stopped_by(egui::PointerButton::Primary) {
-            session.lock().held_viewer_time = None;
-            session.lock().stop();
-            self.drag = None;
+        if show_both {
+            p.text(
+                pos2(tc.left() - 2.0, head.top() + 22.0),
+                Align2::LEFT_CENTER,
+                format!("{alternate} ({:.2} fps)", info.frame_rate.as_f64()),
+                theme::small(),
+                color::ACCENT_DARK,
+            );
         }
+        now
     }
 
     /// AE 26's bar under the Timeline: 19 pt, a black rule on its second
@@ -736,12 +800,15 @@ impl TimelinePanel {
         &mut self,
         ui: &Ui,
         foot: Rect,
+        stage: &Stage,
         info: &CompInfo,
         axis: &TimeAxis,
         now: Time,
         graph_left: f32,
         switches_x: Option<f32>,
         render_time: Option<std::time::Duration>,
+        frame_timing: Option<crate::frame_cost::FrameTimingBreakdown>,
+        layer_breakdowns: &HashMap<PrimPath, crate::frame_cost::LayerTimingBreakdown>,
     ) {
         ui.painter().rect_filled(foot, 0.0, color::PANEL);
         ui.painter().rect_filled(
@@ -811,28 +878,55 @@ impl TimelinePanel {
             }
         }
         // Frame Render Time: the viewer's last rendered frame (AE: green ms).
+        // Clickable to open a detailed per-stage timing breakdown popover.
         let p = ui.painter().with_clip_rect(foot);
         let label_x = foot.left() + 106.0;
         let label = tr("Frame Render Time:");
-        let r = p.text(
+        let r_label = p.text(
             pos2(label_x, mid),
             Align2::LEFT_CENTER,
             label,
             theme::body(),
             color::TEXT,
         );
-        let ms = render_time.map_or(0, |d| d.as_millis());
+        let value_text = format_frame_render_time(render_time);
+        let val_color = render_time_color(if theme::is_light() {
+            theme::Appearance::Light
+        } else {
+            theme::appearance()
+        });
         let r = p.text(
-            pos2(r.right() + 9.0, mid),
+            pos2(r_label.right() + 9.0, mid),
             Align2::LEFT_CENTER,
-            format!("{ms}{}", tr("ms")),
+            &value_text,
             theme::body(),
             // A light skin needs the dark green as much as the Light theme.
-            render_time_color(if theme::is_light() {
-                theme::Appearance::Light
-            } else {
-                theme::appearance()
-            }),
+            val_color,
+        );
+        let hit = Rect::from_min_max(
+            pos2(r_label.left() - 2.0, foot.top() + 2.0),
+            pos2(r.right() + 4.0, foot.bottom() - 1.0),
+        );
+        let rt_resp = ui
+            .interact(hit, ui.id().with("frame_render_time_btn"), Sense::click())
+            .labeled_value(egui::WidgetType::Button, label, &value_text)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if rt_resp.hovered() {
+            p.hline(
+                r.left()..=r.right(),
+                r.bottom() + 1.0,
+                Stroke::new(1.0, val_color),
+            );
+        }
+        timing_popover::show_frame_breakdown(
+            ui,
+            &rt_resp,
+            &info.path,
+            info.frame_rate.as_f64(),
+            render_time,
+            frame_timing,
+            layer_breakdowns,
+            stage,
         );
         // Toggle Switches / Modes (AE's button under the switch columns; F4).
         let text = tr("Toggle Switches / Modes");
@@ -975,5 +1069,31 @@ mod render_time_tests {
                 "{appearance:?}: {value:?} on {ground:?} is only {ratio:.2}:1"
             );
         }
+    }
+
+    #[test]
+    fn frame_render_time_formatting_preserves_sub_ms_precision() {
+        let unit = tr("ms");
+        assert_eq!(format_frame_render_time(None), format!("0 {unit}"));
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::ZERO)),
+            format!("0 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(20))),
+            format!("< 0.1 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(640))),
+            format!("0.6 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(14_340))),
+            format!("14.3 {unit}")
+        );
+        assert_eq!(
+            format_frame_render_time(Some(std::time::Duration::from_micros(142_800))),
+            format!("143 {unit}")
+        );
     }
 }

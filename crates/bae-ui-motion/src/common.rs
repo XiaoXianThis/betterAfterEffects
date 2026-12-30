@@ -1976,6 +1976,58 @@ pub(crate) fn shown_value(
     shown
 }
 
+/// Non-blocking [`shown_value`] for panels: when dragging an expression-driven
+/// attribute, evaluates live overrides so the displayed value tracks the drag;
+/// otherwise reads active expressions through [`crate::async_eval::AsyncEval`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shown_panel_value(
+    resources: &Resources,
+    eval: &mut Evaluator,
+    stage: &Stage,
+    session: &SharedSession,
+    path: &PrimPath,
+    attr: &str,
+    t: Time,
+    ctx: Option<&egui::Context>,
+) -> Option<Value> {
+    let (dragged, live) = {
+        let s = session.lock();
+        let dragged = s.preview_value(path, attr).cloned();
+        let follows = dragged.is_some() && has_expression(stage, path, attr);
+        (dragged, follows.then(|| s.live_overrides(stage)))
+    };
+    if let Some(live) = live {
+        eval.set_overrides(live);
+        let shown = current_value(eval, stage, path, attr, t);
+        eval.set_overrides(Vec::new());
+        return shown;
+    }
+    dragged.or_else(|| panel_value(resources, eval, stage, path, attr, t, ctx))
+}
+
+/// Non-blocking panel lookup for an attribute at comp time `t`.
+///
+/// Attributes without an active expression evaluate inline (pure keyframe
+/// interpolation). Attributes with an active expression read from the shared
+/// background [`crate::async_eval::AsyncEval`] worker when registered, so slow
+/// or looping expressions never stall the UI thread.
+pub(crate) fn panel_value(
+    resources: &Resources,
+    eval: &mut Evaluator,
+    stage: &Stage,
+    path: &PrimPath,
+    attr: &str,
+    t: Time,
+    ctx: Option<&egui::Context>,
+) -> Option<Value> {
+    if crate::async_eval::AsyncEval::has_active_expression(stage, path, attr)
+        && let Some(async_eval) = resources.get::<crate::async_eval::AsyncEval>()
+    {
+        return async_eval.attr_value(stage, path, attr, t, ctx);
+    }
+    current_value(eval, stage, path, attr, t)
+}
+
 /// A pre-comp layer's Essential Property without a value of its own: the
 /// published property's value at the matching time in the pre-comp.
 fn essential_value(

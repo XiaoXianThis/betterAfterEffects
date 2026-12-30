@@ -854,13 +854,9 @@ mod imp {
         library: Arc<MediaLibrary>,
         gpu: Arc<MediaGpu>,
         revisions: FxHashMap<bae_model::PrimPath, i64>,
-<<<<<<< HEAD
-        sources: FxHashMap<SourceKey, Result<Arc<FootageSource>, String>>,
+        sources: FxHashMap<SourceKey, Result<Arc<FootageSource>, super::OpenError>>,
         /// [`MediaLibrary::generation`] when `sources` were made.
         generation: u64,
-=======
-        sources: FxHashMap<SourceKey, Result<Arc<FootageSource>, super::OpenError>>,
->>>>>>> 9af4860c0 (media,render,ui: render unsupported footage as colour bars instead of aborting export)
     }
 
     type Shared = (Weak<GpuContext>, Weak<MediaLibrary>, Weak<MediaGpu>);

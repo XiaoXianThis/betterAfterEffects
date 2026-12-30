@@ -323,6 +323,10 @@ debug = false
 [profile.dev.package.bae-track]
 opt-level = 2
 
+# Keep expression evaluation fast in local dev builds too.
+[profile.dev.package.bae-anim]
+opt-level = 2
+
 # Release: maximum performance and minimum size. `panic = "abort"` (Windows
 # -16 MiB of landing pads and unwind tables, macOS about -7 MiB): the panic hook
 # (bae-platform) still runs first, writes the crash report and the project's

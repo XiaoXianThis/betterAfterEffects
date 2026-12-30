@@ -1376,7 +1376,17 @@ fn param_row(
             stored_shown(session, eval, stage, effect, def, param.id, now)
                 .map(|(.., values, k)| Value::Float(values[k]))
         })
-        .or_else(|| common::current_value(eval.get(cx.stage), stage, effect, &attr, now))
+        .or_else(|| {
+            common::panel_value(
+                cx.resources,
+                eval.get(cx.stage),
+                stage,
+                effect,
+                &attr,
+                now,
+                Some(ui.ctx()),
+            )
+        })
         .or_else(|| {
             let layer = super::layer_of(effect)?;
             // Never set, a layer parameter that starts on the effect's own
@@ -1949,7 +1959,17 @@ fn param_row(
                 .as_ref()
                 .and_then(|s| s.value_for(effect, &attr))
                 .cloned()
-                .or_else(|| common::current_value(eval.get(stage), stage, effect, &attr, now))
+                .or_else(|| {
+                    common::panel_value(
+                        cx.resources,
+                        eval.get(stage),
+                        stage,
+                        effect,
+                        &attr,
+                        now,
+                        Some(ui.ctx()),
+                    )
+                })
                 .or_else(|| def.param(id).and_then(|p| p.default.clone()));
             if let Some(v) = v {
                 values.insert(id, v);

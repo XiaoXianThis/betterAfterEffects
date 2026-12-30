@@ -261,16 +261,36 @@ impl Evaluate {
         &mut self,
         stage: &Stage,
         time: Time,
-    ) -> Result<(bae_anim::EvaluatedComp, bae_render::RenderComp, FrameReads), String> {
+    ) -> Result<
+        (
+            bae_anim::EvaluatedComp,
+            bae_render::RenderComp,
+            FrameReads,
+            crate::frame_cost::EvalBreakdown,
+        ),
+        String,
+    > {
+        let eval_started = Instant::now();
         let (comp, mut reads) = self
             .eval
             .evaluate_comp_traced(stage, &self.scene.key.path, time)
             .map_err(|e| e.to_string())?;
+        let main_eval = eval_started.elapsed();
+        let conv_started = Instant::now();
         let rc = self
             .anim
             .convert_traced(stage, &comp, &mut reads)
             .map_err(|e| e.to_string())?;
-        Ok((comp, rc, reads))
+        let conv_total = conv_started.elapsed();
+        let shutter_eval = self.anim.last_shutter_eval_time().min(conv_total);
+        let prep = conv_total.saturating_sub(shutter_eval);
+        let breakdown = crate::frame_cost::EvalBreakdown {
+            eval: main_eval,
+            shutter_eval,
+            shutter_samples: self.anim.last_shutter_samples(),
+            prep,
+        };
+        Ok((comp, rc, reads, breakdown))
     }
 
     fn frame(
@@ -279,13 +299,17 @@ impl Evaluate {
         epoch: u64,
         time: Time,
         stride: i64,
+        measure: bool,
     ) -> Result<Job, String> {
         let stage = &version.stage;
+        self.eval.set_measure_layer_times(measure);
+        self.anim.set_measure_layer_times(measure);
         let (started, had) = (Instant::now(), bae_platform::process::thread_cpu_time());
-        let (mut comp, mut rc, mut reads) = self.evaluate(stage, time)?;
+        let (mut comp, mut rc, mut reads, mut eval_breakdown) = self.evaluate(stage, time)?;
+        let mut eval_time = started.elapsed();
         self.share = had
             .zip(bae_platform::process::thread_cpu_time())
-            .map(|(had, has)| (has.saturating_sub(had), started.elapsed()));
+            .map(|(had, has)| (has.saturating_sub(had), eval_time));
         // sampleImage: not an interactive thread, so it waits for the sampled
         // pixels (as export does) and evaluates again.
         for _ in 0..bae_anim::SAMPLE_ROUNDS {
@@ -304,8 +328,29 @@ impl Evaluate {
                 .read_samples(stage, &rc, &self.samples)
                 .and_then(|()| sampler.renderer.wait_samples(&self.samples))
                 .map_err(|e| e.to_string())?;
-            (comp, rc, reads) = self.evaluate(stage, time)?;
+            let reeval = Instant::now();
+            let extra;
+            (comp, rc, reads, extra) = self.evaluate(stage, time)?;
+            eval_time += reeval.elapsed();
+            eval_breakdown.eval += extra.eval;
+            eval_breakdown.shutter_eval += extra.shutter_eval;
+            eval_breakdown.shutter_samples =
+                eval_breakdown.shutter_samples.max(extra.shutter_samples);
+            eval_breakdown.prep += extra.prep;
         }
+        // Keep `eval_breakdown.total()` aligned with wall-clock `eval_time`.
+        if let Some(remainder) = eval_time.checked_sub(eval_breakdown.total()) {
+            eval_breakdown.prep += remainder;
+        }
+        let eval_layer_times = if measure {
+            combine_eval_layer_timings(
+                self.eval.last_layer_times(),
+                self.anim.last_shutter_layer_times(),
+                self.anim.last_prep_layer_times(),
+            )
+        } else {
+            Vec::new()
+        };
         Ok(Job {
             stride,
             disk_revision: version.disk_revision,
@@ -320,6 +365,9 @@ impl Evaluate {
             } else {
                 reads
             },
+            eval_breakdown,
+            plan_time: Duration::ZERO,
+            eval_layer_times,
         })
     }
 
@@ -330,7 +378,7 @@ impl Evaluate {
         for &time in soon {
             let version = (self.scene.key.revision, comp_id(&self.scene.key.path));
             let first = shared.looked.lock().unwrap().first(version, time);
-            if first && let Ok((_, comp, _)) = self.evaluate(stage, time) {
+            if first && let Ok((_, comp, _, _)) = self.evaluate(stage, time) {
                 let (request, _) =
                     RenderEngine::request(stage, &comp, self.scene.key.resolution, None);
                 // (Backwards, or once around.)
@@ -343,10 +391,11 @@ impl Evaluate {
     /// `soon`: [`Demand::soon`] of the frame.
     fn plan(
         &mut self,
-        job: Job,
+        mut job: Job,
         disk: Option<&DiskFrames>,
         soon: Vec<Time>,
     ) -> Result<Planned, String> {
+        let started = Instant::now();
         let engine = &mut self.engine;
         engine.soon = soon;
         // The disk cache keeps 8-bit frames only.
@@ -361,6 +410,7 @@ impl Evaluate {
                 .plan(&job.stage, &job.rc, job.scene.key.resolution, job.stride)
                 .map_err(|e| e.to_string())?
         };
+        job.plan_time = started.elapsed();
         Ok(Planned {
             job,
             graph,
@@ -405,6 +455,11 @@ pub(super) struct Coming {
 }
 
 impl Coming {
+    /// Non-blocking check for whether this frame's preparation has finished.
+    pub fn try_recv(&self) -> Result<Planned, std::sync::mpsc::TryRecvError> {
+        self.result.try_recv()
+    }
+
     /// Waits for it. `None` when nobody wants it any more (a seek, an edit, a
     /// stop) or there is none (it failed).
     pub fn wait(self, shared: &Shared) -> Option<Planned> {
@@ -483,6 +538,7 @@ impl Lanes {
         let knows = |i: &usize| self.list[*i].knows.load(Ordering::Relaxed) == comp;
         let warm = loads().filter(|(_, i)| knows(i)).min();
         match (warm, loads().min()) {
+            (Some((0, i)), _) => i,
             (Some((load, i)), _) if soon && load < DEPTH => i,
             (_, Some((0, i))) => i,
             (_, Some((_, i))) if self.list.len() == count => i,
@@ -621,7 +677,7 @@ fn run_lane(
                     local.retarget(&scene);
                     // (An error comes again with the frame itself.)
                     let done = local
-                        .frame(version, epoch, time, 1)
+                        .frame(version, epoch, time, 1, false)
                         .and_then(|job| local.plan(job, None, Vec::new()).map(drop));
                     tracing::debug!(
                         "playback: {} compiled in {:.0} ms ({})",
@@ -647,12 +703,30 @@ fn run_lane(
             } => (version, epoch, time, stride, urgent, result),
         };
         bae_gpu::warm_up::raise_priority(urgent);
+        let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
         let wanted = || {
             let state = shared.state.lock().unwrap();
             !state.shutdown && state.epoch == epoch
         };
+        // Only skip a stale task *before* spending CPU on it, and only when
+        // another newer task is already queued behind it on this lane. Never
+        // discard a frame after evaluation has started (the render thread
+        // fast-forwards only when a newer prepared frame is already in hand),
+        // which prevents livelock when one frame takes longer than two steps.
+        let skip_before_start = auto_drop && load.load(Ordering::Relaxed) > 1 && {
+            let state = shared.state.lock().unwrap();
+            state.epoch == epoch && state.stale_for_realtime(time)
+        };
         let started = Instant::now();
-        if wanted() {
+        if skip_before_start || !wanted() {
+            if skip_before_start {
+                let mut state = shared.state.lock().unwrap();
+                if state.epoch == epoch {
+                    state.queued.retain(|t| *t != time);
+                    shared.changed.notify_all();
+                }
+            }
+        } else {
             #[cfg(test)]
             {
                 shared.prepared.fetch_add(1, Ordering::Relaxed);
@@ -669,31 +743,44 @@ fn run_lane(
                 version.stage.clone(),
                 shared.state.lock().unwrap().soon(time),
             );
-            let prepared = local.frame(version, epoch, time, stride).and_then(|job| {
-                // Superseded meanwhile: no graph for it.
-                let soon = soon.clone();
-                wanted().then(|| local.plan(job, disk, soon)).transpose()
+            let measure = shared
+                .measure_layer_times
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let (prepared, cancelled) = bae_anim::with_cancel(&shared.live_epoch, epoch, || {
+                local
+                    .frame(version, epoch, time, stride, measure)
+                    .and_then(|job| {
+                        // Superseded meanwhile: no graph for it.
+                        let soon = soon.clone();
+                        wanted().then(|| local.plan(job, disk, soon)).transpose()
+                    })
             });
             knows.store(comp, Ordering::Relaxed);
-            match prepared {
-                Ok(Some(planned)) => {
-                    if let Some((busy, passed)) = local.share {
-                        let mut state = shared.state.lock().unwrap();
-                        state.worked.push((busy, passed));
-                        if knew {
-                            state.work = Some((comp, started.elapsed()));
+            if !cancelled {
+                match prepared {
+                    Ok(Some(planned)) => {
+                        let eval_took = started.elapsed();
+                        if local.share.is_some() || knew {
+                            let mut state = shared.state.lock().unwrap();
+                            if let Some((busy, passed)) = local.share {
+                                state.worked.push((busy, passed));
+                            }
+                            if knew {
+                                state.work = Some((comp, eval_took));
+                                state.record_eval(comp, eval_took);
+                            }
                         }
+                        tracing::debug!(
+                            "playback: {:.3} s prepared in {:.0} ms",
+                            time.as_seconds(),
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                        let _ = result.send(planned);
+                        local.look_ahead(&stage, time, &soon, shared);
                     }
-                    tracing::debug!(
-                        "playback: {:.3} s prepared in {:.0} ms",
-                        time.as_seconds(),
-                        started.elapsed().as_secs_f64() * 1e3
-                    );
-                    let _ = result.send(planned);
-                    local.look_ahead(&stage, time, &soon, shared);
+                    Ok(None) => {}
+                    Err(error) => failed(shared, epoch, &scene, time, &error),
                 }
-                Ok(None) => {}
-                Err(error) => failed(shared, epoch, &scene, time, &error),
             }
         }
         load.fetch_sub(1, Ordering::Relaxed);
@@ -743,7 +830,7 @@ pub(super) fn worker(
     loop {
         // Since when there is nothing to do.
         let mut quiet: Option<Instant> = None;
-        let (epoch, scene, time, stride, cached, show, urgent, count, until) = {
+        let (epoch, scene, time, stride, cached, show, predictive, urgent, count, until) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.shutdown || gpu.is_lost() {
@@ -781,8 +868,10 @@ pub(super) fn worker(
                 });
                 state.ahead = ahead.iter().map(|c| c.time).collect();
                 let urgent = state.demand.as_ref().is_some_and(|d| d.idle.is_none());
-                match state.next_frame() {
-                    Work::Render(scene, time, stride) => {
+                let scrubbing = shared.scrubbing.load(Ordering::Relaxed);
+                let auto_drop = shared.auto_drop_frames.load(Ordering::Relaxed);
+                match state.next_frame(scrubbing, auto_drop) {
+                    Work::Render(scene, time, stride, predictive) => {
                         state.queued.push(time);
                         let cached = state.cache.ram.get(&scene.key.frame(time)).cloned();
                         break (
@@ -792,6 +881,7 @@ pub(super) fn worker(
                             stride,
                             cached,
                             true,
+                            predictive,
                             urgent,
                             state.lanes,
                             0,
@@ -805,6 +895,7 @@ pub(super) fn worker(
                             time,
                             stride,
                             None,
+                            false,
                             false,
                             urgent,
                             state.lanes,
@@ -906,7 +997,17 @@ pub(super) fn worker(
                 continue;
             }
         };
-        let mut coming = lanes.prepare(count, version, time, stride, epoch, urgent, show);
+        // Predictive frames target future ticks, so fan them across all lanes
+        // immediately (`soon = false`) rather than piling them onto one warm lane.
+        let mut coming = lanes.prepare(
+            count,
+            version,
+            time,
+            stride,
+            epoch,
+            urgent,
+            show && !predictive,
+        );
         if !show {
             coming.until = until;
             ahead.push(coming);

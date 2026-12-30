@@ -299,7 +299,7 @@ fn frame_clock_reports_the_work_between_its_stamps() {
         1024,
         1024,
         wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let view = target.create_view(&Default::default());
     let mut encoder = ctx.device().create_command_encoder(&Default::default());
@@ -319,7 +319,7 @@ fn frame_clock_reports_the_work_between_its_stamps() {
     }
     ctx.queue().submit([encoder.finish()]);
     let sink = reported.clone();
-    clock.stop(&ctx, move |took| *sink.lock() = Some(took));
+    clock.stop_after(&ctx, Some(&target), move |took| *sink.lock() = Some(took));
     let mut spins = 0;
     let took = loop {
         ctx.poll();
@@ -330,7 +330,56 @@ fn frame_clock_reports_the_work_between_its_stamps() {
         assert!(spins < 10_000, "the clock never reported");
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
-    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    eprintln!("FrameClock measured GPU clear work: {took:?}");
+    assert!(
+        took > std::time::Duration::ZERO && took < std::time::Duration::from_secs(1),
+        "{took:?}"
+    );
+
+    // Dropping an unstopped FrameClock releases its pooled slot immediately,
+    // and running more than 6 consecutive frames recycles slots without starving.
+    for _ in 0..8 {
+        let dropped = bae_gpu::timer::FrameClock::start(&ctx)
+            .expect("pooled slot should be released on drop");
+        drop(dropped);
+    }
+    for i in 0..10 {
+        let reported = Arc::new(parking_lot::Mutex::new(None));
+        let clock = bae_gpu::timer::FrameClock::start(&ctx)
+            .unwrap_or_else(|| panic!("frame {i}: pooled FrameClock slot starved"));
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        for _ in 0..4 {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        ctx.queue().submit([encoder.finish()]);
+        let sink = reported.clone();
+        clock.stop_after(&ctx, Some(&target), move |d| *sink.lock() = Some(d));
+        let mut spins = 0;
+        let d = loop {
+            ctx.poll();
+            if let Some(d) = *reported.lock() {
+                break d;
+            }
+            spins += 1;
+            assert!(spins < 10_000, "frame {i}: pooled clock never reported");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            d > std::time::Duration::ZERO && d < std::time::Duration::from_secs(1),
+            "frame {i}: {d:?}"
+        );
+    }
 }
 
 #[test]

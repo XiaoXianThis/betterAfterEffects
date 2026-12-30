@@ -399,6 +399,10 @@ impl Default for PreviewProfiles {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Settings applied when this shortcut starts a preview.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreviewOptions {
@@ -416,6 +420,10 @@ pub struct PreviewOptions {
     pub fps: Option<f64>,
     /// Frames skipped between the frames played.
     pub skip: u32,
+    /// Automatically drop late frames when rendering falls behind so playback
+    /// stays real-time (like Premiere / DaVinci / Blender AV-Sync).
+    #[serde(default = "default_true")]
+    pub auto_drop_frames: bool,
     /// Resolution while playing: `None` = Auto (the viewer's), else 1 (Full),
     /// 2 (Half), 3 (Third), 4 (Quarter).
     pub resolution: Option<u32>,
@@ -452,6 +460,7 @@ impl Default for PreviewOptions {
             from_current: true,
             fps: None,
             skip: 0,
+            auto_drop_frames: true,
             resolution: None,
             move_time: true,
         }
@@ -614,6 +623,9 @@ pub struct Session {
     /// Automatically key animatable UI value edits.
     pub auto_key: bool,
     pub(crate) held_viewer_time: Option<(PrimPath, Time)>,
+    /// Whether the user is actively scrubbing the Timeline CTI or timecode,
+    /// so viewers enable Fast Previews (Adaptive Resolution) while dragging.
+    pub(crate) cti_scrubbing: bool,
     /// While following someone (Window ▸ Collaborators): the comp and time
     /// [`crate::presence::follow`] last put the view on; the user's own move
     /// away from it stops following.
@@ -625,6 +637,8 @@ pub struct Session {
     /// Last UI frame in which a visible timeline requested per-layer CPU timings.
     pub(crate) timing_column_frame: Option<u64>,
     pub(crate) layer_times: HashMap<PrimPath, std::time::Duration>,
+    /// Per-layer stage breakdown (`eval`, `shutter_eval`, `prep`, `render_cpu`, `render_gpu`).
+    pub(crate) layer_timing_breakdowns: HashMap<PrimPath, crate::frame_cost::LayerTimingBreakdown>,
     /// Effect Controls shows this effect's input histogram (AE's Levels):
     /// the effect and the UI frame it was drawn in.
     pub(crate) histogram_wanted: Option<(PrimPath, u64)>,
@@ -635,6 +649,8 @@ pub struct Session {
     /// How long the viewer's last rendered frame took (AE's Frame Render
     /// Time under the Timeline).
     pub(crate) frame_render_time: Option<std::time::Duration>,
+    /// Detailed stage breakdown for [`Self::frame_render_time`].
+    pub(crate) frame_timing: Option<crate::frame_cost::FrameTimingBreakdown>,
     /// Comp shown in the viewer and timeline.
     pub active_comp: Option<PrimPath>,
     /// The comp active before it (AE's Switch Between Current and Last
@@ -963,15 +979,18 @@ impl Session {
             loading_lut: _,
             auto_key: _,
             held_viewer_time: _,
+            cti_scrubbing: _,
             follow_view: _,
             my_pointer: _,
             channel_frame: _,
             timing_column_frame: _,
             layer_times: _,
+            layer_timing_breakdowns: _,
             histogram_wanted: _,
             histogram: _,
             histogram_stamp: _,
             frame_render_time: _,
+            frame_timing: _,
             active_comp: _,
             last_comp: _,
             open_comps: _,
@@ -1640,9 +1659,11 @@ impl Session {
     /// cannot show that frame yet (a cold start), the clock and the sound
     /// wait for it ([`PREROLL_MAX`] at most) instead of skipping it.
     pub(crate) fn hold_first_frame(&mut self, ready: bool) {
+        let drop_frames = self.preview_options().auto_drop_frames;
         if let Some(pb) = &mut self.playback {
             pb.unseen = 0;
-            pb.holding = !ready && pb.ordinal == 0 && pb.requested.elapsed() < PREROLL_MAX;
+            pb.holding =
+                !drop_frames && !ready && pb.ordinal == 0 && pb.requested.elapsed() < PREROLL_MAX;
             if pb.holding {
                 pb.started = Instant::now();
             }
@@ -2463,10 +2484,11 @@ impl Session {
     pub(crate) fn update_preview(&mut self, cx: &bae_ui::PanelContext<'_>, info: &CompInfo) {
         let mute =
             crate::prefs::current(cx.resources).bool("previews.mute_audio_when_not_realtime");
+        let auto_drop = self.preview_options().auto_drop_frames;
         if self.mute_slow_preview != mute
             && let Some(output) = &self.output
         {
-            output.set_muted(mute && self.audio_clock && self.playback_stats.slow);
+            output.set_muted(mute && !auto_drop && self.audio_clock && self.playback_stats.slow);
         }
         self.mute_slow_preview = mute;
         // A viewer locked to another comp keeps the playing comp's mix.
@@ -2680,7 +2702,12 @@ impl Session {
     /// frames across loops, even when the event loop wakes several frames late.
     pub fn tick(&mut self, now: Instant) {
         let options = self.preview_options();
-        let (repeat, skip, video) = (options.repeat, options.skip, options.video);
+        let (repeat, skip, video, drop_frames) = (
+            options.repeat,
+            options.skip,
+            options.video,
+            options.auto_drop_frames,
+        );
         let Some(pb) = self.playback.as_mut() else {
             return;
         };
@@ -2689,7 +2716,7 @@ impl Session {
             return;
         }
         self.playback_stats.drawn = None;
-        if pb.holding && pb.requested.elapsed() < PREROLL_MAX {
+        if !drop_frames && pb.holding && pb.requested.elapsed() < PREROLL_MAX {
             pb.started = now;
             return;
         }
@@ -2721,14 +2748,24 @@ impl Session {
             let heard = self.audio_clock && pb.sound.is_some();
             if shown {
                 // A display that shows more pictures than there are makes up
-                // for a short delay. Behind by more, the sound waits; without
-                // sound the clock goes on from here.
+                // for a short delay. Behind by more, either jump straight to
+                // real time (Auto Drop Frames) or hold sound/clock (AE mode).
                 let short = (pb.fps * MADE_UP.as_secs_f64()) as u64;
                 let behind = due >= next + step.max(short);
-                if behind && !heard {
-                    pb.run_from(Duration::from_secs_f64(next as f64 / pb.fps), now);
+                if behind && drop_frames {
+                    pb.waiting_for_picture = false;
+                    (due.max(pb.ordinal), false)
+                } else {
+                    if behind && !heard {
+                        pb.run_from(Duration::from_secs_f64(next as f64 / pb.fps), now);
+                    }
+                    (next, behind && heard)
                 }
-                (next, behind && heard)
+            } else if drop_frames {
+                // Rendering fell behind: advance the playhead in real time and
+                // keep audio running instead of freezing on the late frame.
+                pb.waiting_for_picture = false;
+                (due.max(pb.ordinal), false)
             } else {
                 pb.waiting_for_picture = true;
                 (pb.ordinal, heard)
@@ -2750,7 +2787,7 @@ impl Session {
                 }
             }
         }
-        let finished = finished && !each_picture;
+        let finished = finished && (!each_picture || drop_frames);
         let stats = &mut self.playback_stats;
         if ordinal == pb.ordinal && !finished {
             return;
@@ -2813,7 +2850,8 @@ impl Session {
     /// Count only frames submitted to the native presentation surface.
     pub fn frame_presented(&mut self, now: Instant) {
         self.artwork.seen();
-        let skip = self.preview_options().skip;
+        let options = self.preview_options();
+        let (skip, auto_drop) = (options.skip, options.auto_drop_frames);
         let Some(pb) = self.playback.as_mut() else {
             return;
         };
@@ -2848,6 +2886,7 @@ impl Session {
             let requested = pb.fps / every as f64;
             stats.slow = f64::from(stats.frames + 1) < requested * elapsed.as_secs_f64();
             if self.mute_slow_preview
+                && !auto_drop
                 && self.audio_clock
                 && let Some(output) = &self.output
             {
@@ -3086,9 +3125,8 @@ mod tests {
         i.frame_rate = FrameRate::FPS_59_94;
         let time = |f| i.frame_rate.frame_to_time(f);
         i.work_area = TimeRange::new(Time::ZERO, time(3));
-        let mut s = Session {
-            ..Default::default()
-        };
+        let mut s = Session::default();
+        s.preview.profiles[0].auto_drop_frames = false;
         s.play(&i);
         let start = s.playback.as_ref().unwrap().started;
         let next = s.playback_deadline().unwrap();
@@ -3141,11 +3179,22 @@ mod tests {
         draw: f64,
         refresh: Option<u32>,
     ) -> (Vec<i64>, u64, bool) {
+        played_mode(fps, present, draw, refresh, true)
+    }
+
+    fn played_mode(
+        fps: FrameRate,
+        present: f64,
+        draw: f64,
+        refresh: Option<u32>,
+        auto_drop_frames: bool,
+    ) -> (Vec<i64>, u64, bool) {
         let mut i = info();
         i.frame_rate = fps;
         i.duration = Time::from_seconds(60.0);
         i.work_area = TimeRange::new(Time::ZERO, i.duration);
         let mut s = Session::default();
+        s.preview.profiles[0].auto_drop_frames = auto_drop_frames;
         s.play(&i);
         let start = s.playback.as_ref().unwrap().started;
         let (mut wall, mut done, mut shown) = (0.0, 0.0, vec![0]);
@@ -3245,13 +3294,15 @@ mod tests {
         }
     }
 
-    /// Pictures that take longer than playing them: the preview is slower,
-    /// and none is left out but those the display could not have shown.
+    /// Pictures that take longer than playing them: with Auto Drop Frames off,
+    /// the preview is slower, and none is left out but those the display could
+    /// not have shown.
     #[test]
     fn a_picture_that_is_not_ready_is_waited_for() {
         for fps in RATES {
             for draw in [0.05, 0.4] {
-                let (shown, dropped, slow) = played(fps, 1.0 / 60.0, draw, Some(60_000));
+                let (shown, dropped, slow) =
+                    played_mode(fps, 1.0 / 60.0, draw, Some(60_000), false);
                 let over = if fps == FrameRate::FPS_120 { 2 } else { 1 };
                 let what = format!("{fps:?}, {draw} s a picture: {shown:?}");
                 assert!(shown.windows(2).all(|w| w[1] - w[0] <= over), "{what}");
@@ -3260,6 +3311,26 @@ mod tests {
                 let most = (3.0 / draw).min(3.0 * fps.as_f64());
                 assert!(shown.len() as f64 >= most * 0.7, "{what}");
                 assert!(slow || draw < 1.0 / fps.as_f64() * 1.3, "{what}");
+            }
+        }
+    }
+
+    /// With Auto Drop Frames on (the default), slow rendering drops late frames
+    /// and keeps playback at 1.0x real-time speed.
+    #[test]
+    fn auto_drop_frames_keeps_realtime_under_slow_rendering() {
+        for fps in [FrameRate::FPS_30, FrameRate::FPS_60] {
+            for draw in [0.2, 0.5] {
+                let (shown, dropped, _slow) = played(fps, 1.0 / 60.0, draw, Some(60_000));
+                let at = *shown.last().unwrap() as f64 / fps.as_f64();
+                let what = format!("{fps:?}, {draw} s a picture: {shown:?}");
+                // Reaches ~3 s of comp time within 3 s of wall time (real-time).
+                assert!(
+                    (3.0 - at) <= draw + 0.1,
+                    "expected real-time progress near 3.0 s, got {at:.2} s ({what})"
+                );
+                assert!(dropped > 0, "slow rendering should drop frames ({what})");
+                assert!(shown.len() >= 5, "should still display frames ({what})");
             }
         }
     }

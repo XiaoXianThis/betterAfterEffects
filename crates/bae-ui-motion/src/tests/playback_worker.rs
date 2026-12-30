@@ -548,6 +548,7 @@ fn live_preview_prepares_ahead_of_the_first_drag() {
             keep_shown: false,
             plays: false,
             measure: false,
+            eval_time: Duration::ZERO,
             samples: None,
             render: true,
             histogram: None,
@@ -2100,4 +2101,388 @@ fn frames_that_show_the_same_picture_are_drawn_once() {
     let first = picture(12);
     assert!((13..18).all(|frame| picture(frame) == first));
     assert!(picture(18) != first && picture(11) != first);
+}
+
+/// End-to-end GPU verification of:
+/// 1. Auto Drop Frames keeps full pipelining and fills RAM cache on fast comps.
+/// 2. Playback per-layer GPU + eval render times survive `sync_timings` refreshes.
+/// 3. All-green cached playback dynamically updates both Frame Render Time and
+///    per-layer Render Time as the playhead moves across cached frames.
+#[test]
+fn auto_drop_frames_caches_ram_and_replays_per_frame_timings() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, shape) = h.comp_with_layers();
+    // Frame 0 is light; frames 1+ run a measurable expression loop so frame 0
+    // and frame 1 have distinct real render times even after both are cached.
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": shape,
+            "attr": "transform:rotation",
+            "source": "let n = time > 0.01 ? 150000 : 10; let k = 0; for (let i = 0; i < n; i++) { k = (k + i) % 7; } k + time * 30;"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut preview = crate::gpu_preview::GpuPreview::with(gpu.clone(), registry.clone());
+    preview.playback.set_auto_drop_frames(true);
+    preview.playback.set_measure_layer_times(true);
+
+    let rate = FrameRate::FPS_30;
+    let frames = 4;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(frames));
+    let deadline = crate::tests::hang_deadline();
+
+    let poll_frame =
+        |preview: &mut crate::gpu_preview::GpuPreview, frame: i64, wait_timing: bool| {
+            let time = rate.frame_to_time(frame);
+            loop {
+                for e in registry.snapshot() {
+                    if e.texture.is_some() {
+                        registry.set_display_handle(e.id, Some(e.id.raw()));
+                    }
+                }
+                preview.poll();
+                if let Some((_, actual, _)) = preview.playback.poll(
+                    &h.stage,
+                    &h.resources,
+                    &path,
+                    time,
+                    rate,
+                    range,
+                    true,
+                    0,
+                    [1; 2],
+                    false,
+                    &h.ctx,
+                ) {
+                    preview.sync_playback_timings(&h.resources, &path, true, true);
+                    if actual == time {
+                        let timing_ready = !wait_timing
+                            || preview.playback.shown_timing().is_some_and(|t| {
+                                t.frame_breakdown.is_some() && t.render_layer_times.is_some()
+                            });
+                        if timing_ready {
+                            return;
+                        }
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for frame {frame}: {}",
+                    preview.debug_state()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+    // Pass 1: render and cache all frames with Auto Drop Frames ON.
+    for f in 0..frames {
+        poll_frame(&mut preview, f, true);
+    }
+    while preview.playback.cached_runs() != (frames as usize, 1) {
+        assert!(
+            Instant::now() < deadline,
+            "auto_drop_frames should still fill RAM cache, got {:?}",
+            preview.playback.cached_runs()
+        );
+        preview.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(preview.playback.ram_bytes() > 0);
+
+    // Wait briefly so async GPU timestamp readbacks settle for cached frames.
+    for _ in 0..10 {
+        preview.poll();
+        preview.sync_playback_timings(&h.resources, &path, true, true);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Pass 2 (all-green cached replay): moving playhead between cached frames 0
+    // and 1 must NOT re-render, yet must update both Frame Render Time and
+    // per-layer Render Time to each frame's own recorded cost.
+    let rendered_before = preview.playback.frames_rendered();
+
+    poll_frame(&mut preview, 0, true);
+    let (frame0_total, frame0_shape, frame0_solid) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 0 render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+            s.layer_times.get(&solid).copied().unwrap_or_default(),
+        )
+    };
+
+    // Verify `sync_timings` (simulating UI AsyncEval refresh on the next frame)
+    // preserves playback GPU/CPU render times instead of wiping them out.
+    preview.sync_timings(
+        &h.resources,
+        &path,
+        Duration::from_micros(5),
+        Some(&[(solid.clone(), Duration::from_micros(5))]),
+        true,
+    );
+    let solid_after_sync = h
+        .session()
+        .lock()
+        .layer_times
+        .get(&solid)
+        .copied()
+        .unwrap_or_default();
+    assert!(
+        solid_after_sync > Duration::from_micros(5),
+        "sync_timings must preserve GPU/CPU render time above 5us eval: before={frame0_solid:?}, after={solid_after_sync:?}"
+    );
+
+    poll_frame(&mut preview, 1, true);
+    let (frame1_total, frame1_shape, frame1_solid) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 1 render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+            s.layer_times.get(&solid).copied().unwrap_or_default(),
+        )
+    };
+
+    poll_frame(&mut preview, 0, true);
+    let (frame0_again_total, frame0_again_shape) = {
+        let session = h.session();
+        let s = session.lock();
+        (
+            s.frame_render_time.expect("frame 0 replay render time"),
+            s.layer_times.get(&shape).copied().unwrap_or_default(),
+        )
+    };
+
+    eprintln!(
+        "e2e timings: f0 total={frame0_total:?} (shape={frame0_shape:?}, solid={frame0_solid:?}, after_sync={solid_after_sync:?}); f1 total={frame1_total:?} (shape={frame1_shape:?}, solid={frame1_solid:?})"
+    );
+    assert_eq!(
+        preview.playback.frames_rendered(),
+        rendered_before,
+        "replaying cached frames should not re-render"
+    );
+    assert!(
+        frame1_total > frame0_total,
+        "cached frame 1 ({frame1_total:?}) should report higher Frame Render Time than frame 0 ({frame0_total:?})"
+    );
+    assert!(
+        frame1_shape > frame0_shape,
+        "cached frame 1 shape layer ({frame1_shape:?}) should report higher Render Time than frame 0 ({frame0_shape:?})"
+    );
+    assert_eq!(frame0_again_total, frame0_total);
+    assert_eq!(frame0_again_shape, frame0_shape);
+    assert!(
+        frame1_total >= frame1_shape,
+        "Frame Render Time ({frame1_total:?}) should be at least the shape layer's Render Time ({frame1_shape:?})"
+    );
+}
+
+/// Regression test for slow 60fps real-time playback with Auto Drop Frames ON:
+/// when each frame takes > 2 frame intervals to prepare/render (e.g. 50 ms at
+/// 60 fps), the pipeline must never livelock dropping every queued frame, and
+/// must continuously render and display advancing frames to the viewport.
+#[test]
+fn auto_drop_frames_slow_60fps_never_livelocks_and_displays_frames() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, _shape) = h.comp_with_layers();
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": solid,
+            "attr": "transform:rotation",
+            "source": "time * 180"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut worker = PlaybackPreview::new(gpu.clone(), registry.clone());
+    worker.set_auto_drop_frames(true);
+    // Simulate a heavy 60fps comp (~50 ms CPU eval + ~25 ms render > 2 frames).
+    worker.slow_down_cpu(Duration::from_millis(50));
+    worker.slow_down(Duration::from_millis(25));
+
+    let rate = FrameRate::FPS_60;
+    let total_frames = 360;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(total_frames));
+    let start = Instant::now();
+    let mut displayed: Vec<Time> = Vec::new();
+    // Simulate 1.2 s of 60 Hz real-time playback ticks.
+    while start.elapsed() < Duration::from_millis(1200) {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        let elapsed_frames = (start.elapsed().as_secs_f64() * 60.0) as i64 % total_frames;
+        let time = rate.frame_to_time(elapsed_frames);
+        if let Some((_, actual, _)) = worker.poll(
+            &h.stage,
+            &h.resources,
+            &path,
+            time,
+            rate,
+            range,
+            true,
+            0,
+            [1; 2],
+            false,
+            &h.ctx,
+        ) && displayed.last().copied() != Some(actual)
+        {
+            displayed.push(actual);
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(
+        worker.frames_rendered() >= 3,
+        "slow 60fps Auto Drop Frames must render frames without livelock, rendered={} prepared={} displayed={displayed:?} state={}",
+        worker.frames_rendered(),
+        worker.frames_prepared(),
+        worker.debug_state(),
+    );
+    assert!(
+        displayed.len() >= 3,
+        "viewport must continuously display advancing frames under Auto Drop Frames, displayed={displayed:?}"
+    );
+    assert!(
+        displayed.windows(2).all(|w| w[1] > w[0]),
+        "displayed frames must advance monotonically: {displayed:?}"
+    );
+}
+
+/// End-to-end multi-lane GPU verification of Predictive Lead + Adaptive Stride:
+/// simulates a heavy 60 fps comp (80 ms single-lane CPU eval + 5 ms GPU render)
+/// where tail-chasing would drop ~2/3 of frames and lag 5+ frames behind audio.
+/// With predictive lead + adaptive stride across parallel lanes, steady-state
+/// frames must land on time (low A/V lag) with high multi-lane throughput.
+#[test]
+fn predictive_lead_delivers_high_throughput_and_low_av_lag() {
+    let Some(gpu) = bae_gpu::testing::shared_context() else {
+        return;
+    };
+    let mut h = super::Harness::new();
+    let (path, solid, _shape) = h.comp_with_layers();
+    h.run(
+        "attr.set_expression",
+        serde_json::json!({
+            "path": solid,
+            "attr": "transform:rotation",
+            "source": "time * 180"
+        }),
+    );
+    let registry = Arc::new(ViewportTextureRegistry::new());
+    let mut worker = PlaybackPreview::new(gpu.clone(), registry.clone());
+    worker.set_auto_drop_frames(true);
+    let rate = FrameRate::FPS_60;
+    let total_frames = 360;
+    let range = TimeRange::new(Time::ZERO, rate.frame_to_time(total_frames));
+
+    // Warm frame 0 (parked) before playback starts, matching real usage where
+    // the user opens a comp, sees frame 0, then presses Space.
+    let parked_range = TimeRange::new(Time::ZERO, rate.frame_duration());
+    let warm_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < warm_deadline {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        if worker
+            .poll(
+                &h.stage,
+                &h.resources,
+                &path,
+                Time::ZERO,
+                rate,
+                parked_range,
+                false,
+                0,
+                [1; 2],
+                false,
+                &h.ctx,
+            )
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Now simulate a heavy 60 fps comp: 80 ms CPU eval + 5 ms render (~5.1
+    // frames single-frame latency; 3 lanes can sustain ~30 fps on stride 2).
+    worker.slow_down_cpu(Duration::from_millis(80));
+    worker.slow_down(Duration::from_millis(5));
+
+    let start = Instant::now();
+    // (requested_frame, displayed_frame) whenever a brand-new frame reaches the screen.
+    let mut arrivals: Vec<(i64, i64)> = Vec::new();
+    let mut last_actual: Option<Time> = None;
+    while start.elapsed() < Duration::from_millis(1600) {
+        for e in registry.snapshot() {
+            if e.texture.is_some() {
+                registry.set_display_handle(e.id, Some(e.id.raw()));
+            }
+        }
+        let elapsed_frames = (start.elapsed().as_secs_f64() * 60.0) as i64 % total_frames;
+        let time = rate.frame_to_time(elapsed_frames);
+        if let Some((_, actual, _)) = worker.poll(
+            &h.stage,
+            &h.resources,
+            &path,
+            time,
+            rate,
+            range,
+            true,
+            0,
+            [1; 2],
+            false,
+            &h.ctx,
+        ) && last_actual != Some(actual)
+        {
+            last_actual = Some(actual);
+            let actual_frame = rate.time_to_frame(actual);
+            arrivals.push((elapsed_frames, actual_frame));
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    // Inspect steady-state frames after the initial 400 ms startup/warm-up window.
+    let steady: Vec<(i64, i64)> = arrivals
+        .iter()
+        .copied()
+        .filter(|&(req, _)| req >= 24)
+        .collect();
+    let steady_lags: Vec<i64> = steady.iter().map(|&(req, got)| req - got).collect();
+    let avg_lag = if steady_lags.is_empty() {
+        999.0
+    } else {
+        steady_lags.iter().sum::<i64>() as f64 / steady_lags.len() as f64
+    };
+    eprintln!(
+        "predictive_lead E2E: total_displayed={} steady={} avg_lag={avg_lag:.2}f lags={steady_lags:?} rendered={} prepared={}",
+        arrivals.len(),
+        steady.len(),
+        worker.frames_rendered(),
+        worker.frames_prepared(),
+    );
+    assert!(
+        steady.len() >= 12,
+        "steady-state throughput over ~1.2s must achieve multi-lane FPS (>=10 fps even under CI load), got {} steady frames: {arrivals:?}",
+        steady.len()
+    );
+    assert!(
+        avg_lag <= 2.5,
+        "predictive lead must keep steady-state A/V lag near zero (<= 2.5 frames), got avg_lag={avg_lag:.2}f lags={steady_lags:?}"
+    );
+    assert!(
+        arrivals.windows(2).all(|w| w[1].1 >= w[0].1),
+        "displayed frames must advance monotonically: {arrivals:?}"
+    );
 }

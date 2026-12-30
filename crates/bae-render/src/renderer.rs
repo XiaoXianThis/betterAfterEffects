@@ -77,8 +77,10 @@ pub struct FrameStats {
     pub mask_bytes_kept: u64,
     /// CPU time building the graph.
     pub build: Duration,
-    /// CPU time encoding and submitting.
+    /// CPU time encoding and submitting (excluding paced GPU waits).
     pub encode: Duration,
+    /// CPU time spent waiting for paced/split GPU submissions to drain.
+    pub wait: Duration,
 }
 
 /// A rendered frame: a premultiplied working-format image of the comp (or of
@@ -426,12 +428,21 @@ pub struct Renderer {
     effects: EffectLibrary,
     /// Measure per-layer render times ([`RenderedFrame::layer_times`]).
     layer_times: bool,
+    /// Start a [`bae_gpu::timer::FrameClock`] right before submitting each
+    /// rendered frame to measure pure GPU execution time.
+    frame_clock_enabled: bool,
+    /// Frame clock started for the most recent rendered frame.
+    frame_clock: Option<bae_gpu::timer::FrameClock>,
     /// `sampleImage` read-backs in flight.
     sample_jobs: crate::sample::SampleJobs,
     /// Timestamp queries for per-layer GPU times (created when needed).
     gpu_timer: Option<crate::gpu_timer::GpuTimer>,
+    /// Optional callback invoked when GPU per-layer timings finish reading back.
+    layer_times_cb: Option<crate::gpu_timer::LayerTimesCallback>,
     /// The newest per-layer GPU times read back.
     gpu_times: Vec<(PrimPath, Duration)>,
+    /// Newest unread `(comp, per-layer cpu+gpu breakdown)` from [`Self::gpu_timer`].
+    pending_layer_times: Option<(PrimPath, Vec<crate::gpu_timer::LayerRenderTime>)>,
     /// Worker renderers: frames go to the GPU a little at a time so the UI's
     /// frames are never queued behind a heavy one ([`Renderer::yield_to_ui`]).
     paced: bool,
@@ -708,9 +719,13 @@ impl Renderer {
             providers: SourceProviders::new(),
             effects: EffectLibrary::new(),
             layer_times: false,
+            frame_clock_enabled: false,
+            frame_clock: None,
             sample_jobs: Default::default(),
             gpu_timer: None,
+            layer_times_cb: None,
             gpu_times: Vec::new(),
+            pending_layer_times: None,
             paced: false,
             submitter: Default::default(),
             gpu,
@@ -769,12 +784,84 @@ impl Renderer {
     pub fn set_layer_times(&mut self, on: bool) {
         self.layer_times = on;
         if on && self.gpu_timer.is_none() {
-            self.gpu_timer = crate::gpu_timer::GpuTimer::new(self.gpu.device());
+            let mut timer = crate::gpu_timer::GpuTimer::new(self.gpu.device());
+            if let Some(t) = &mut timer {
+                t.set_callback(self.layer_times_cb.clone());
+            }
+            self.gpu_timer = timer;
         }
         if !on {
             self.gpu_timer = None;
             self.gpu_times.clear();
+            self.pending_layer_times = None;
         }
+    }
+
+    /// Enables or disables starting a [`bae_gpu::timer::FrameClock`] right
+    /// before each frame's first GPU submission (retrieved via
+    /// [`Self::take_frame_clock`]).
+    pub fn set_frame_clock(&mut self, on: bool) {
+        self.frame_clock_enabled = on;
+        if !on {
+            self.frame_clock = None;
+        }
+    }
+
+    /// Takes the [`bae_gpu::timer::FrameClock`] started right before the most
+    /// recent rendered frame's GPU submission, if any.
+    pub fn take_frame_clock(&mut self) -> Option<bae_gpu::timer::FrameClock> {
+        self.frame_clock.take()
+    }
+
+    /// Registers a callback invoked whenever per-layer GPU timestamps finish
+    /// reading back, passing the comp path and combined CPU + GPU render times.
+    pub fn set_layer_times_callback(
+        &mut self,
+        callback: Option<crate::gpu_timer::LayerTimesCallback>,
+    ) {
+        self.layer_times_cb = callback.clone();
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.set_callback(callback);
+        }
+    }
+
+    fn harvest_gpu_times(&mut self) {
+        if let Some(timer) = &mut self.gpu_timer
+            && let Some(sample) = timer.poll_latest(self.gpu.device())
+        {
+            self.gpu_times = sample.gpu;
+            self.pending_layer_times = Some((sample.comp, sample.breakdown));
+        }
+    }
+
+    /// Polls pending GPU timestamp readbacks without blocking and returns the
+    /// newest completed `(comp, combined_cpu_plus_gpu_layer_times)` if any
+    /// arrived since the last call.
+    pub fn poll_layer_times(&mut self) -> Option<(PrimPath, Vec<(PrimPath, Duration)>)> {
+        self.harvest_gpu_times();
+        self.pending_layer_times.take().map(|(comp, entries)| {
+            (
+                comp,
+                entries
+                    .into_iter()
+                    .map(|e| (e.layer.clone(), e.total()))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Polls pending GPU timestamp readbacks without blocking and returns the
+    /// newest completed `(comp, per-layer CPU + GPU breakdown)` if any arrived.
+    pub fn poll_layer_render_times(
+        &mut self,
+    ) -> Option<(PrimPath, Vec<crate::gpu_timer::LayerRenderTime>)> {
+        self.harvest_gpu_times();
+        self.pending_layer_times.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_times_for_test(&self) -> &[(PrimPath, Duration)] {
+        &self.gpu_times
     }
 
     /// The shared GPU context.
@@ -1668,6 +1755,7 @@ impl Renderer {
         // Failures of this frame's effects only.
         let _ = crate::effect::take_effect_failures();
         let _ = crate::effect::take_effect_shortages();
+        self.frame_clock = None;
         let executed = execute(
             &self.gpu,
             &mut self.pipelines,
@@ -1693,13 +1781,16 @@ impl Renderer {
             &mut self.shadow_maps,
             &mut self.submitter,
             crate::exec::Timing {
+                comp: Some(&comp.path),
                 cpu: self.layer_times,
                 gpu: self.gpu_timer.as_mut(),
                 paced: self.paced,
+                frame_clock: self.frame_clock_enabled,
             },
             output,
             probe.and_then(|(node, _)| Some((node, self.probe_pass.ready(self.gpu.device())?))),
         )?;
+        self.frame_clock = executed.frame_clock;
         let mut effect_failures = crate::effect::take_effect_failures();
         effect_failures.extend(executed.image.failures());
         let effect_shortages = crate::effect::take_effect_shortages();
@@ -1713,12 +1804,7 @@ impl Renderer {
             crate::probe::finish(read, effect.clone(), comp.time, &self.histogram);
             *taken = Some(input.unwrap_or(0));
         }
-        if let Some(timer) = &mut self.gpu_timer {
-            let period = self.gpu.queue().get_timestamp_period();
-            if let Some(times) = timer.collect(self.gpu.device(), period) {
-                self.gpu_times = times;
-            }
-        }
+        self.harvest_gpu_times();
         if let (Some(before), Some(keys)) = (&mut self.drawn_before, &images) {
             before.clear();
             before.extend(keys.iter().flatten());
@@ -1726,7 +1812,7 @@ impl Renderer {
         self.overwritten_before.clear();
         self.overwritten_before
             .extend(executed.overwritable.iter().copied());
-        let encode = encode_start.elapsed();
+        let encode = encode_start.elapsed().saturating_sub(executed.wait);
         self.pool.end_frame();
         self.shadow_maps.end_frame();
         bae_model::cache_memory::next_frame();
@@ -1769,6 +1855,7 @@ impl Renderer {
                     mask_bytes_kept: self.mask_buffers.kept_bytes(),
                     build,
                     encode,
+                    wait: executed.wait,
                 },
                 warnings,
                 effect_failures,
@@ -1776,7 +1863,7 @@ impl Renderer {
                 footage_failures,
                 undrawn_text,
                 incomplete: incomplete || waits,
-                layer_times: layer_times(&graph, &executed.node_times),
+                layer_times: executed.layer_times,
                 layer_gpu_times: self.gpu_times.clone(),
                 content_key: root.filter(|_| !incomplete && !waits),
             },
@@ -1955,9 +2042,11 @@ impl Renderer {
                 &mut self.shadow_maps,
                 &mut self.submitter,
                 crate::exec::Timing {
+                    comp: None,
                     cpu: false,
                     gpu: None,
                     paced: false,
+                    frame_clock: false,
                 },
                 None,
                 None,
@@ -1999,7 +2088,15 @@ impl Renderer {
 
     /// Blocks until the GPU has finished all submitted work.
     pub fn wait_idle(&self) -> Result<(), RenderError> {
-        Ok(self.gpu.wait_idle()?)
+        self.gpu.wait_idle()?;
+        if self
+            .gpu_timer
+            .as_ref()
+            .is_some_and(crate::gpu_timer::GpuTimer::has_pending)
+        {
+            self.gpu.wait_idle()?;
+        }
+        Ok(())
     }
 
     /// Converts a frame to 8-bit RGBA on the GPU and reads it back (blocking).
@@ -2206,17 +2303,4 @@ impl Renderer {
             None,
         );
     }
-}
-
-/// Node times added up per top-level layer, in drawing order.
-fn layer_times(graph: &RenderGraph, times: &[Duration]) -> Vec<(PrimPath, Duration)> {
-    let mut out: Vec<(PrimPath, Duration)> = Vec::new();
-    for (owner, time) in graph.owners.iter().zip(times) {
-        let Some(layer) = owner else { continue };
-        match out.iter_mut().find(|(l, _)| l == layer) {
-            Some((_, total)) => *total += *time,
-            None => out.push((layer.clone(), *time)),
-        }
-    }
-    out
 }

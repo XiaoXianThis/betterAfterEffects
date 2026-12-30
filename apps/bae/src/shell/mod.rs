@@ -3286,11 +3286,19 @@ impl Shell {
 
     /// Mailbox presentation does not wait for vblank, so continuous egui
     /// repaints outside playback (which paces itself by frame deadlines) wait
-    /// for the display's next refresh after the last presented frame.
+    /// for the display's next refresh after the last presented frame. FIFO
+    /// presentation is already paced by vblank, so adding a software timer on
+    /// top only adds phase-slip latency.
     fn idle_frame_wait(&self) -> Duration {
         let (Some(view), Some(last)) = (&self.view, self.last_present) else {
             return Duration::ZERO;
         };
+        if matches!(
+            view.surface.config().present_mode,
+            wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
+        ) {
+            return Duration::ZERO;
+        }
         let playing = self
             .app
             .resource::<bae_ui_motion::SharedSession>()
@@ -4421,14 +4429,15 @@ impl Shell {
             self.native_menus
                 .extend(bae_ui::native_menu::take_requests(&view.egui_ctx));
         }
+        let skip_menu_sync = self.dragging && invocations.is_empty();
         #[cfg(target_os = "macos")]
-        {
+        if !skip_menu_sync {
             menu::sync_title_theme(&view.window);
             for window in self.floats.borrow().windows() {
                 menu::sync_title_theme(window);
             }
         }
-        if let Some(menu) = &mut self.menu {
+        if !skip_menu_sync && let Some(menu) = &mut self.menu {
             #[cfg(windows)]
             menu.sync_theme(&view.window);
             let open = workspace.open_panels();
@@ -5437,10 +5446,13 @@ impl ApplicationHandler<UserEvent> for Shell {
         if matches!(event, WindowEvent::Focused(true)) {
             pointer_size::read();
         }
-        if let WindowEvent::Focused(front) = event
-            && let Some(session) = self.app.resource::<bae_ui_motion::SharedSession>()
-        {
-            session.lock().artwork.window(front);
+        if let WindowEvent::Focused(front) = event {
+            if !front {
+                self.dragging = false;
+            }
+            if let Some(session) = self.app.resource::<bae_ui_motion::SharedSession>() {
+                session.lock().artwork.window(front);
+            }
         }
         // During a Windows sizing loop several WM_SIZE/WM_PAINT pairs can
         // arrive before about_to_wait. A frame for the previous size cannot

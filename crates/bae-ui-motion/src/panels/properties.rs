@@ -442,7 +442,15 @@ impl PropertiesPanel {
                     );
                 }
                 common::goto(ui, left + PROP_VALUE);
-                let current = common::current_value(self.eval.get(stage), stage, first, attr, now);
+                let current = common::panel_value(
+                    cx.resources,
+                    self.eval.get(stage),
+                    stage,
+                    first,
+                    attr,
+                    now,
+                    Some(ui.ctx()),
+                );
                 let same_value = targets.iter().all(|t| {
                     query::sample_attr(stage, t, attr, query::to_key_time(stage, t, now))
                         == query::sample_attr(stage, first, attr, query::to_key_time(stage, first, now))

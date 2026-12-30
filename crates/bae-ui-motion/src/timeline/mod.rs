@@ -30,6 +30,7 @@ mod stroke_row;
 mod switches;
 #[cfg(test)]
 mod tests;
+mod timing_popover;
 mod waveform;
 mod wheel;
 mod work_area;
@@ -599,6 +600,9 @@ pub struct TimelinePanel {
     /// The work area bar, for tests.
     #[cfg(test)]
     pub(crate) last_work_area: Option<Rect>,
+    /// The X position where the CTI body line was painted on the last frame, for tests.
+    #[cfg(test)]
+    pub(crate) last_cti_x: Option<f32>,
     /// The Time Navigator bar, for tests.
     #[cfg(test)]
     pub(crate) last_navigator: Option<Rect>,
@@ -1839,20 +1843,20 @@ impl TimelinePanel {
             pos2(graph_right, body.bottom()),
         );
 
-        self.follow_ruler(ui, cx, &session, &info, &axis);
         // While a preview runs the indicator stays, and `now` is the picture shown.
-        let (now, indicator, preview) = {
-            let s = session.lock();
-            let comp = &info.path;
-            (s.time(comp), s.indicator(comp), s.preview_time(comp))
-        };
+        let indicator = session.lock().indicator(&info.path);
         let (pointer_x, shift) =
             ui.input(|i| (i.pointer.interact_pos().map(|p| p.x), i.modifiers.shift));
-        self.marker_plan = self.plan_marker_drag(stage, &info, &axis, indicator, pointer_x, shift);
-        self.bar_plan = self.plan_bar_drag(stage, &info, &axis, indicator, pointer_x, shift);
-        self.header(
+        let indicator = self.header(
             ui, cx, &session, &info, head, colrow, cols, &axis, indicator,
         );
+        let (now, preview) = {
+            let s = session.lock();
+            let comp = &info.path;
+            (s.time(comp), s.preview_time(comp))
+        };
+        self.marker_plan = self.plan_marker_drag(stage, &info, &axis, indicator, pointer_x, shift);
+        self.bar_plan = self.plan_bar_drag(stage, &info, &axis, indicator, pointer_x, shift);
 
         // Share one parent menu across the visible rows.
         let layers = self.layer_list(stage, &info.path);
@@ -2266,28 +2270,40 @@ impl TimelinePanel {
                 p.vline(axis.x(*t), cti_body.y_range(), Stroke::new(1.0, c.color));
             }
         }
-        let line = |t, color| {
-            p.vline(axis.x(t), cti_body.y_range(), Stroke::new(1.0, color));
-        };
-        line(indicator, color::PLAYHEAD);
+        let x = axis.x(indicator);
+        #[cfg(test)]
+        {
+            self.last_cti_x = Some(x);
+        }
+        p.vline(x, cti_body.y_range(), Stroke::new(1.0, color::PLAYHEAD));
         if let Some(at) = preview {
-            line(at, PREVIEW_LINE);
+            p.vline(axis.x(at), cti_body.y_range(), Stroke::new(1.0, PREVIEW_LINE));
         }
 
         let switches_x = [Column::Switches, Column::Modes]
             .into_iter()
             .find(|c| self.columns.visible(*c) && cols.on_screen(*c))
             .map(|c| full.left() + cols.x(c));
-        let render_time = session.lock().frame_render_time;
+        let (render_time, frame_timing, layer_breakdowns) = {
+            let s = session.lock();
+            (
+                s.frame_render_time,
+                s.frame_timing,
+                s.layer_timing_breakdowns.clone(),
+            )
+        };
         self.footer(
             ui,
             foot,
+            stage,
             &info,
             &axis,
             indicator,
             graph_left,
             switches_x,
             render_time,
+            frame_timing,
+            &layer_breakdowns,
         );
         self.columns.scrollbar(ui, foot, cols);
 

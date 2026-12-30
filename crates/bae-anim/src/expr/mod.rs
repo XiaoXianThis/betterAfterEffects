@@ -12,7 +12,7 @@
 
 mod depth;
 pub(crate) mod fast;
-mod limit;
+pub(crate) mod limit;
 pub(crate) mod noise;
 mod path;
 pub(crate) mod rewrite;
@@ -548,7 +548,7 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>, cx: &Cx<'_, '_>, e: &ExprProp) -> Value {
         None if SCOPE.with(|s| s.borrow().is_none()) => return e.base.sample(cx),
         None => {}
     }
-    if is_given_up(cx, e) {
+    if is_given_up(cx, e) || limit::is_cancelled() {
         return e.base.sample(cx);
     }
     let running = limit::Running::start(&e.source);
@@ -633,6 +633,12 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>, cx: &Cx<'_, '_>, e: &ExprProp) -> Value {
             });
             return value;
         }
+        if running.is_cancelled() {
+            return pre;
+        }
+    }
+    if running.is_cancelled() {
+        return pre;
     }
     if !push(cx, e) {
         return pre;
@@ -654,6 +660,9 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>, cx: &Cx<'_, '_>, e: &ExprProp) -> Value {
     if deferred {
         // A dependency was too deep to finish here: it is tried again after that one.
         swap_deferred(true);
+        return pre;
+    }
+    if running.is_cancelled() {
         return pre;
     }
     let result = result.and_then(|js| {

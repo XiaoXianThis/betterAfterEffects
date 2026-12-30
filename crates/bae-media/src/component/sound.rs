@@ -157,15 +157,19 @@ impl Sound {
         {
             self.decode()?;
         }
-        let skip = start
-            .saturating_sub(self.start)
-            .min((self.window.len() / channels) as u64);
-        self.window.drain(..skip as usize * channels);
-        self.start += skip;
-        Ok(&self.window[..end
-            .saturating_sub(self.start)
-            .min((self.window.len() / channels) as u64) as usize
-            * channels])
+        // Keep a 2-second sliding history so overlapping analysis windows stay
+        // in-window without re-seeking, compacting only past 2× the budget.
+        let history = (rate * 2).max(count);
+        let keep_from = start.min(end.saturating_sub(history));
+        let window_frames = (self.window.len() / channels) as u64;
+        if keep_from > self.start && window_frames > history.saturating_mul(2) {
+            let drop_frames = (keep_from - self.start).min(window_frames);
+            self.window.drain(..drop_frames as usize * channels);
+            self.start += drop_frames;
+        }
+        let from = ((start.saturating_sub(self.start)) as usize * channels).min(self.window.len());
+        let to = ((end.saturating_sub(self.start)) as usize * channels).min(self.window.len());
+        Ok(&self.window[from..to])
     }
 }
 

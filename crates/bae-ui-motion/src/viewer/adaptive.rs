@@ -83,6 +83,8 @@ mod tests {
         Some(Cost {
             scale,
             took: Duration::from_millis(ms),
+            eval: Duration::ZERO,
+            breakdown: crate::frame_cost::FrameTimingBreakdown::default(),
             at: Instant::now(),
         })
     }

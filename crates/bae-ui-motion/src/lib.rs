@@ -26,6 +26,7 @@ pub mod ae_panels;
 mod ae_shells;
 pub mod artwork;
 mod assist;
+mod async_eval;
 mod attr_names;
 mod audio_analysis;
 pub mod catalog;
@@ -277,6 +278,9 @@ impl AppModule for MotionUiModule {
         }
         if app.resource::<common::ActionEval>().is_none() {
             app.insert_resource(common::ActionEval::default());
+        }
+        if app.resource::<async_eval::AsyncEval>().is_none() {
+            app.insert_resource(async_eval::AsyncEval::default());
         }
         let session = app
             .resource::<SharedSession>()
