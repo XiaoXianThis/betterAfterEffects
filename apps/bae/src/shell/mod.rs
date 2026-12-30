@@ -834,13 +834,17 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
     shell.pending.extend(startup_ae.flatten());
     #[cfg(feature = "upstream-updater")]
     {
-        shell.workspace.updates = updates.map(|mut updates| {
-            #[cfg(feature = "upstream-market")]
-            {
+        #[cfg(feature = "upstream-market")]
+        {
+            shell.workspace.updates = updates.map(|mut updates| {
                 updates.plug_ins = shell.app.resource::<Arc<bae_ui_market::Service>>().cloned();
-            }
-            updates
-        });
+                updates
+            });
+        }
+        #[cfg(not(feature = "upstream-market"))]
+        {
+            shell.workspace.updates = updates;
+        }
     }
     if let Some(discovery) = shell.app.resource::<Arc<crate::cep::Discovery>>() {
         discovery.log();

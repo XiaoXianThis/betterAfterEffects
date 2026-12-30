@@ -12,6 +12,7 @@ default-run = "bae"
 autobins = false
 
 [features]
+default = []
 profile-sync = ["bae-shell/profile-sync"]
 upstream-updater = ["bae-shell/upstream-updater"]
 upstream-market = ["bae-shell/upstream-market"]

@@ -396,7 +396,7 @@ impl About {
         ui.horizontal_top(|ui| {
             icon(ui, ICON_SIZE);
             ui.add_space(10.0);
-            ui.vertical(|ui| self.head(ui, &mut pressed));
+            ui.vertical(|ui| pressed = self.head(ui));
         });
         ui.add_space(4.0);
         ui.add(egui::Label::new(dim(tr(INDEPENDENT)).font(theme::small())).wrap());
@@ -515,7 +515,11 @@ impl About {
 
     /// Its name, what it is, the badges, and what is about this version.
     #[cfg(feature = "upstream-about-promo")]
-    fn head(&mut self, ui: &mut Ui, pressed: &mut Option<&'static str>) {
+    fn head(&mut self, ui: &mut Ui) -> Option<&'static str> {
+        #[cfg(feature = "upstream-updater")]
+        let mut pressed = None;
+        #[cfg(not(feature = "upstream-updater"))]
+        let pressed = None;
         ui.horizontal(|ui| {
             let name = egui::RichText::new(bae_platform::APP_NAME).font(bold(ui, 26.0));
             ui.label(name.color(color::TEXT_STRONG));
@@ -532,10 +536,8 @@ impl About {
         ui.horizontal_wrapped(|ui| {
             #[cfg(feature = "upstream-updater")]
             if dialog::button(ui, tr("Check for Updates..."), 0.0).clicked() {
-                *pressed = Some(crate::updates::CHECK_NOW);
+                pressed = Some(crate::updates::CHECK_NOW);
             }
-            #[cfg(not(feature = "upstream-updater"))]
-            let _ = pressed;
             if dialog::button(ui, tr("What's New"), 0.0).clicked() {
                 open(&links::github_downloads(Some(bae_platform::VERSION)));
             }
@@ -546,6 +548,7 @@ impl About {
                 }
             }
         });
+        pressed
     }
 
     /// Who makes it: the name, the studio, and what they say.

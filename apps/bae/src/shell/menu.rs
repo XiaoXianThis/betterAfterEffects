@@ -1663,10 +1663,19 @@ mod tests {
         assert_eq!(chord("shell.file.save_as").as_deref(), Some("Cmd+Shift+S"));
         let window = titles(menu("Window"));
         let extensions = window.iter().position(|t| t == "Extensions ▸").unwrap();
+        #[cfg(feature = "upstream-market")]
         assert_eq!(
             window[extensions - 1..extensions + 3],
             ["---", "Extensions ▸", "Plug-in Market...", "---"]
         );
+        #[cfg(not(feature = "upstream-market"))]
+        {
+            assert_eq!(
+                window[extensions - 1..extensions + 2],
+                ["---", "Extensions ▸", "---"]
+            );
+            assert!(!window.iter().any(|t| t == "Plug-in Market..."));
+        }
         assert_eq!(
             window[window.len() - 7..],
             [

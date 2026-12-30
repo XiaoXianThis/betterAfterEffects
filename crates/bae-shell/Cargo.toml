@@ -9,15 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+default = []
 profile-sync = ["bae-sync/test-nas", "bae-ui/profile-panels"]
 # Upstream mass-market modules (all disabled by default in personal builds).
 upstream-updater = ["dep:bae-update", "bae-prefs/upstream-updater"]
 upstream-market = [
     "dep:bae-market",
     "dep:bae-ui-market",
+    "bae-prefs/upstream-market",
     "bae-ui-motion/upstream-market",
 ]
 upstream-performance-level = [
+    "bae-gpu/upstream-performance-level",
     "bae-prefs/upstream-performance-level",
     "bae-host/upstream-performance-level",
     "bae-ui/upstream-performance-level",

@@ -1692,6 +1692,7 @@ fn panel_menus_match_chinese_and_selection() {
         ("刷新列表", true, false),
         ("管理效果...", true, false),
         // BAE's own.
+        #[cfg(feature = "upstream-market")]
         ("在插件市场里找更多...", true, false),
     ];
     let observed: Vec<_> = before
@@ -1699,6 +1700,12 @@ fn panel_menus_match_chinese_and_selection() {
         .map(|(label, enabled, checked)| (label.as_str(), *enabled, *checked))
         .collect();
     assert_eq!(observed, expected);
+    #[cfg(not(feature = "upstream-market"))]
+    assert!(
+        !observed
+            .iter()
+            .any(|(label, _, _)| *label == "在插件市场里找更多...")
+    );
     fx.run("project.set_settings", json!({"bit_depth": "32"}));
     assert!(menu_states(&fx, &mut browser).contains(&(
         "显示所有颜色深度的效果".into(),

@@ -23,6 +23,7 @@ pub const AUTOMATICALLY: &str = "updates.check_automatically";
 pub const IN_BACKGROUND: &str = "updates.download_in_background";
 pub const WITHOUT_ASKING: &str = "updates.install_automatically";
 /// Plug-ins without code, whose new versions draw the same.
+#[cfg(feature = "upstream-market")]
 pub const PLUG_INS: &str = "updates.plug_ins_automatically";
 /// Quit, and start again as the new version ([`bae_ui::action::ids::QUIT`]).
 pub const RESTART: &str = "update";

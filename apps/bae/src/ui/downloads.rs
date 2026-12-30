@@ -2,9 +2,12 @@
 //! Updates, and where BAE could not update itself.
 
 use bae_platform::links;
+#[cfg(feature = "upstream-updater")]
 use bae_ui::widgets;
+#[cfg(feature = "upstream-updater")]
 use egui::Ui;
 
+#[cfg(feature = "upstream-updater")]
 use crate::i18n::tr;
 
 pub const ZH: &[(&str, &str)] = &[
@@ -15,6 +18,7 @@ pub const ZH: &[(&str, &str)] = &[
 /// A place to download from.
 pub struct Place {
     /// Its button in Preferences ▸ Updates.
+    #[cfg(feature = "upstream-updater")]
     pub button: &'static str,
     /// For [`tr`].
     pub name: &'static str,
@@ -22,6 +26,7 @@ pub struct Place {
 }
 
 /// The buttons of all places in Preferences ▸ Updates, also of one that is not used.
+#[cfg(feature = "upstream-updater")]
 pub const BUTTONS: [&str; 2] = ["updates.github", "updates.site"];
 
 /// The places there are; `version` is the one GitHub's page is of, the newest without one.
@@ -31,12 +36,14 @@ pub fn places(version: Option<&str>) -> Vec<Place> {
 
 fn of(version: Option<&str>, site: Option<&str>) -> Vec<Place> {
     let mut places = vec![Place {
+        #[cfg(feature = "upstream-updater")]
         button: BUTTONS[0],
         name: "GitHub Downloads",
         page: links::github_downloads(version),
     }];
     if let Some(page) = site {
         places.push(Place {
+            #[cfg(feature = "upstream-updater")]
             button: BUTTONS[1],
             name: "rimlight.studio Downloads",
             page: page.to_owned(),
@@ -46,6 +53,7 @@ fn of(version: Option<&str>, site: Option<&str>) -> Vec<Place> {
 }
 
 /// The buttons that are not to be seen in Preferences.
+#[cfg(feature = "upstream-updater")]
 pub fn unused_buttons() -> Vec<&'static str> {
     let used = places(None);
     let unused = |button: &&str| used.iter().all(|place| place.button != *button);
@@ -53,12 +61,14 @@ pub fn unused_buttons() -> Vec<&'static str> {
 }
 
 /// The page of the button `id`.
+#[cfg(feature = "upstream-updater")]
 pub fn page_of(id: &str) -> Option<String> {
     let mut places = places(None).into_iter();
     places.find_map(|place| (place.button == id).then_some(place.page))
 }
 
 /// Draws the links to them.
+#[cfg(feature = "upstream-updater")]
 pub(crate) fn links(ui: &mut Ui, version: Option<&str>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
@@ -81,6 +91,7 @@ mod tests {
         assert_eq!(names(None), ["GitHub Downloads"]);
         let both = ["GitHub Downloads", "rimlight.studio Downloads"];
         assert_eq!(names(Some("https://rimlight.studio/")), both);
+        #[cfg(feature = "upstream-updater")]
         assert_eq!(unused_buttons().is_empty(), links::DOWNLOADS.is_some());
     }
 }
