@@ -232,14 +232,13 @@ fn by_label(report: &wgpu::AllocatorReport) -> String {
     text
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_vendor = "apple")))]
 mod tests {
     use super::*;
     use crate::level::{Level, Limits, Machine};
 
     /// A Ryzen's graphics with 2 GB of the computer's 16 set aside, which says a little less.
     #[test]
-    #[cfg(not(target_vendor = "apple"))]
     fn graphics_in_the_processor_are_no_small_card() {
         let gib = 1_u64 << 30;
         for own in [0, 512 << 20, 2 * gib, 4 * gib] {

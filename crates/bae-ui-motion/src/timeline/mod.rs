@@ -2227,7 +2227,11 @@ impl TimelinePanel {
         }
         p.vline(x, cti_body.y_range(), Stroke::new(1.0, color::PLAYHEAD));
         if let Some(at) = preview {
-            p.vline(axis.x(at), cti_body.y_range(), Stroke::new(1.0, PREVIEW_LINE));
+            p.vline(
+                axis.x(at),
+                cti_body.y_range(),
+                Stroke::new(1.0, PREVIEW_LINE),
+            );
         }
 
         let switches_x = [Column::Switches, Column::Modes]

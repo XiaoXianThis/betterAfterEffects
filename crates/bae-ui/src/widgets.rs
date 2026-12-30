@@ -1348,12 +1348,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
 
 /// Like [`search_field`], with a stable explicit [`egui::Id`] so focus survives
 /// container layout changes (e.g. a panel beginning to scroll).
-pub fn search_field_with_id(
-    ui: &mut Ui,
-    id: egui::Id,
-    text: &mut String,
-    width: f32,
-) -> Response {
+pub fn search_field_with_id(ui: &mut Ui, id: egui::Id, text: &mut String, width: f32) -> Response {
     search_field_inner(ui, Some(id), text, width)
 }
 

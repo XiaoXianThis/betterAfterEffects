@@ -275,7 +275,7 @@ impl MissingText {
     /// Draws it at the bottom of `area`, `lifted` points higher.
     pub(super) fn ui(
         &mut self,
-        ui: &mut Ui,
+        ui: &Ui,
         stage: &Stage,
         comp: &bae_anim::EvaluatedComp,
         area: Rect,
