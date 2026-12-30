@@ -3073,6 +3073,7 @@ mod tests {
     fn playback_goes_on_where_nobody_sees_it() {
         let i = info();
         let mut s = Session::default();
+        s.preview.profiles[0].auto_drop_frames = false;
         s.play(&i);
         let start = s.playback.as_ref().unwrap().started;
         let at = |frame: u32| start + Duration::from_secs_f64((f64::from(frame) + 0.5) / 30.0);
