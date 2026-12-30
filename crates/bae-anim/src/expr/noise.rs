@@ -7,11 +7,13 @@
 use std::sync::LazyLock;
 
 const B: usize = 4096;
+const MASK: usize = B - 1;
+const MASK_I64: i64 = (B - 1) as i64;
 const OFFSET: [f64; 3] = [0.012123, -0.2323, 0.57212];
 
 struct Tables {
-    gradients: Vec<[f64; 3]>,
-    perm: Vec<usize>,
+    gradients: Box<[[f64; 3]; B]>,
+    perm: Box<[u16; B]>,
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| {
@@ -20,42 +22,74 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
         state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         state as usize % (2 * B)
     };
-    let gradients = (0..B)
-        .map(|_| {
-            let v = [(); 3].map(|()| rand() as f64 - B as f64);
-            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            v.map(|c| c / len)
-        })
-        .collect();
-    let mut perm: Vec<usize> = (0..B).collect();
-    for i in (1..B).rev() {
-        perm.swap(i, rand() % B);
+    let mut gradients = vec![[0.0; 3]; B].into_boxed_slice();
+    for g in gradients.iter_mut() {
+        let v = [(); 3].map(|()| rand() as f64 - B as f64);
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        *g = v.map(|c| c / len);
     }
+    let gradients: Box<[[f64; 3]; B]> = gradients.try_into().expect("B gradients");
+    let mut perm = vec![0u16; B].into_boxed_slice();
+    for (i, slot) in perm.iter_mut().enumerate() {
+        *slot = i as u16;
+    }
+    for i in (1..B).rev() {
+        perm.swap(i, rand() & MASK);
+    }
+    let perm: Box<[u16; B]> = perm.try_into().expect("B perms");
     Tables { gradients, perm }
 });
 
 /// `noise(v)` for one to three components.
+#[inline]
 pub(crate) fn noise(v: &[f64]) -> f64 {
-    lattice([0, 1, 2].map(|d| v.get(d).map_or(0.0, |x| x + OFFSET[d])))
+    match v {
+        [x] => noise1(*x),
+        [x, y] => noise2(*x, *y),
+        [x, y, z, ..] => noise3(*x, *y, *z),
+        [] => lattice([0.0, 0.0, 0.0]),
+    }
+}
+
+#[inline]
+pub(crate) fn noise1(x: f64) -> f64 {
+    lattice([x + OFFSET[0], 0.0, 0.0])
+}
+
+#[inline]
+pub(crate) fn noise2(x: f64, y: f64) -> f64 {
+    lattice([x + OFFSET[0], y + OFFSET[1], 0.0])
+}
+
+#[inline]
+pub(crate) fn noise3(x: f64, y: f64, z: f64) -> f64 {
+    lattice([x + OFFSET[0], y + OFFSET[1], z + OFFSET[2]])
 }
 
 /// The noise at a point of the lattice's own coordinates (no offset).
+#[inline]
 pub(crate) fn lattice(point: [f64; 3]) -> f64 {
     let t = &*TABLES;
-    let (mut cell, mut r) = ([0usize; 3], [0.0; 3]);
-    for d in 0..3 {
-        let u = point[d] + 65536.0;
-        let f = u.floor();
-        cell[d] = (f as i64).rem_euclid(B as i64) as usize;
-        r[d] = u - f;
-    }
-    let [bx, by, bz] = cell;
-    let [rx, ry, rz] = r;
-    let p = |i: usize| t.perm[i % B];
+    let ux = point[0] + 65536.0;
+    let uy = point[1] + 65536.0;
+    let uz = point[2] + 65536.0;
+    let fx = ux.floor();
+    let fy = uy.floor();
+    let fz = uz.floor();
+    let bx = ((fx as i64) & MASK_I64) as usize;
+    let by = ((fy as i64) & MASK_I64) as usize;
+    let bz = ((fz as i64) & MASK_I64) as usize;
+    let rx = ux - fx;
+    let ry = uy - fy;
+    let rz = uz - fz;
+
+    let perm = &*t.perm;
+    let grads = &*t.gradients;
+    let p = |i: usize| perm[i & MASK] as usize;
     let (i, j) = (p(bx), p(bx + 1));
     let (b00, b10, b01, b11) = (p(i + by), p(j + by), p(i + by + 1), p(j + by + 1));
     let at = |b: usize, z: usize, x: f64, y: f64, z_: f64| {
-        let g = t.gradients[(b + z) % B];
+        let g = grads[(b + z) & MASK];
         g[0] * x + g[1] * y + g[2] * z_
     };
     let s = |x: f64| x * x * (3.0 - 2.0 * x);
